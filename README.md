@@ -27,7 +27,7 @@ A web app for watching Formula 1 sessions with real timing data, car positions o
 ## Features
 
 - **F1 TV broadcast** (new in 2.5, live timing in 2.5.1) - watch a session's F1 TV broadcast inside the app, live or as a replay, synced automatically to the timing, with onboard cameras, telemetry and mini-sectors beside it. See [F1 TV broadcast](#f1-tv-broadcast)
-- **Live timing** (Beta) - connect to live F1 sessions during race weekends with real-time data from the F1 SignalR stream, including a broadcast delay slider and automatic detection of post-session replays
+- **Live timing** (Beta) - connect to live F1 sessions during race weekends with real-time data from the F1 SignalR stream, including a broadcast delay slider, automatic detection of post-session replays, and timing-estimated car track positions when running without a paid F1 TV subscription
 - **Track map** with real-time car positions from GPS telemetry, updating every 0.5 seconds with smooth interpolation, marshal sector flags, and toggleable corner numbers
 - **Driver leaderboard** showing position, gap to leader, interval, last lap time, sector indicators (qualifying/practice), tyre compound and age, tyre history, pit stop count and live pit timer, grid position changes, fastest lap indicator, investigation/penalty status, and sub-1-second interval highlighting
 - **Team radio** - the radio messages F1 picks for the world feed pop up over the track map with the driver, a caption and the audio, in replays and live timing (requires an F1 TV sign-in). Captions are made locally on your server with [Whisper](https://github.com/SYSTRAN/faster-whisper), and can optionally be improved by an AI model through OpenRouter. Choose the models in Settings > Team Radio. Accuracy varies depending on quality and clarity
@@ -183,6 +183,8 @@ All configuration is managed through the `.env` file. No need to edit `docker-co
 | `TEAM_RADIO_LIVE_MODEL` | `TEAM_RADIO_MODEL` | Whisper model for live timing only, where a caption needs to be ready within your broadcast delay. Same choices. For example, `large-v3-turbo` for replays and `small.en` for live |
 | `TEAM_RADIO_AI` | `false` | Improve captions with an AI model through OpenRouter (needs `OPENROUTER_API_KEY`). Sends each clip's audio and Whisper's caption, with the session's drivers and F1 terms. If a request fails, Whisper's caption is kept |
 | `TEAM_RADIO_AI_MODEL` | `google/gemini-3.5-flash-lite` | OpenRouter model for AI captions; it must accept audio. Also `google/gemini-3.5-flash`, `google/gemini-2.5-flash`, `openai/gpt-audio-mini`. The default costs a few cents a race weekend |
+| `ESTIMATED_LIVE_POSITIONS` | `true` | Estimate live car positions on the track map from free SignalR timing data (mini-sectors, sectors, gaps) when F1 TV live GPS (`Position.z`) is unavailable |
+| `OPENF1_TRACK_FALLBACK` | `true` | Fetch and cache historical circuit outlines and speed profiles from OpenF1's free historical API when no local `track.json` exists |
 
 ### F1 TV account
 

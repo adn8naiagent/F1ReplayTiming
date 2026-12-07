@@ -40,6 +40,7 @@ class LiveSession:
         self._msg_logged = False
         self._radio_tasks: set[asyncio.Task] = set()
         self._recorded_positions = False
+        self._strip_positions = False
         self._year: int | None = None  # picks the team radio caption vocabulary
         self._history: deque[dict] = deque(maxlen=_HISTORY_S)
         self._history_task: asyncio.Task | None = None
@@ -51,6 +52,7 @@ class LiveSession:
         data_dir: str | None = None,
         speed: float = 10.0,
         use_signalr: bool = False,
+        strip_positions: bool = False,
     ):
         """Start the live session.
 
@@ -60,7 +62,10 @@ class LiveSession:
         if self._started:
             return
         self._year = year or None
+        self._strip_positions = strip_positions
 
+        from app_config import estimated_live_positions_enabled, openf1_track_fallback_enabled
+        from services import openf1_track
         from services.live_state import LiveStateManager
         from services.storage import get_json
 
@@ -81,11 +86,19 @@ class LiveSession:
         # Load track normalization params and outline for position mapping
         track_norm = None
         track_points = None
+        estimator_profile = None
         if year and round_num:
             track_data = _find_track_data(year, round_num, self.session_type)
+            if track_data is None and openf1_track_fallback_enabled():
+                track_data = await openf1_track.get_or_fetch_circuit_profile(year, round_num)
             if track_data:
                 track_norm = track_data.get("norm")
                 track_points = track_data.get("track_points")
+                estimator_profile = track_data.get("estimator_profile")
+                if estimator_profile is None and openf1_track_fallback_enabled():
+                    cached_profile = openf1_track.get_cached_circuit_profile(year, round_num)
+                    if cached_profile:
+                        estimator_profile = cached_profile.get("estimator_profile")
                 if track_norm and track_points:
                     logger.info(f"Loaded track data for live session {year}/{round_num}/{self.session_type}: "
                                 f"{len(track_points)} points, norm={track_norm}")
@@ -99,11 +112,16 @@ class LiveSession:
             track_points=track_points,
             # The test replayer runs at `speed`; positions play out at the same rate
             clock_rate=speed if data_dir else 1.0,
+            estimator_profile=estimator_profile,
+            enable_estimator=estimated_live_positions_enabled(),
         )
 
         if data_dir:
             # Recordings made while signed in include car positions
-            self._recorded_positions = os.path.exists(os.path.join(data_dir, "Position.z.jsonStream"))
+            self._recorded_positions = (
+                not strip_positions
+                and os.path.exists(os.path.join(data_dir, "Position.z.jsonStream"))
+            )
             from services.live_test_replayer import LiveTestReplayer
             self._replayer = LiveTestReplayer(data_dir, speed_multiplier=speed)
             self._replayer.load()
@@ -166,6 +184,8 @@ class LiveSession:
 
     async def _on_message(self, topic: str, data: dict, timestamp: float):
         """Handle a message from the replayer or SignalR client."""
+        if self._strip_positions and topic in ("Position", "Position.z"):
+            return
         if not self._msg_logged:
             logger.info(f"First SignalR message received: topic={topic}")
             self._msg_logged = True
@@ -314,7 +334,12 @@ def _get_test_data_dir(year: int, round_num: int, session_type: str) -> str | No
 
 
 async def _get_or_create_session(
-    year: int, round_num: int, session_type: str, speed: float, source: str
+    year: int,
+    round_num: int,
+    session_type: str,
+    speed: float,
+    source: str,
+    strip_positions: bool = False,
 ) -> LiveSession | None:
     """Get existing live session or create a new one.
 
@@ -329,22 +354,38 @@ async def _get_or_create_session(
             # Force real SignalR connection
             session = LiveSession(key, session_type)
             _live_sessions[key] = session
-            await session.start(year=year, round_num=round_num, use_signalr=True)
+            await session.start(
+                year=year, round_num=round_num, use_signalr=True, strip_positions=strip_positions
+            )
         elif source == "test" and data_dir:
             # Force test replayer
             session = LiveSession(key, session_type)
             _live_sessions[key] = session
-            await session.start(year=year, round_num=round_num, data_dir=data_dir, speed=speed)
+            await session.start(
+                year=year,
+                round_num=round_num,
+                data_dir=data_dir,
+                speed=speed,
+                strip_positions=strip_positions,
+            )
         elif source == "auto":
             # Auto: use test data if available, otherwise try SignalR
             if data_dir:
                 session = LiveSession(key, session_type)
                 _live_sessions[key] = session
-                await session.start(year=year, round_num=round_num, data_dir=data_dir, speed=speed)
+                await session.start(
+                    year=year,
+                    round_num=round_num,
+                    data_dir=data_dir,
+                    speed=speed,
+                    strip_positions=strip_positions,
+                )
             else:
                 session = LiveSession(key, session_type)
                 _live_sessions[key] = session
-                await session.start(year=year, round_num=round_num, use_signalr=True)
+                await session.start(
+                    year=year, round_num=round_num, use_signalr=True, strip_positions=strip_positions
+                )
         else:
             return None
 
@@ -370,6 +411,7 @@ async def live_websocket(
     type: str = Query("R"),
     speed: float = Query(10.0),
     source: str = Query("auto"),
+    strip_positions: bool = Query(False),
     token: str = Query(""),
 ):
     from auth import is_auth_enabled, verify_token
@@ -391,7 +433,9 @@ async def live_websocket(
 
     session = None
     try:
-        session = await _get_or_create_session(year, round_num, type, speed, source)
+        session = await _get_or_create_session(
+            year, round_num, type, speed, source, strip_positions=strip_positions
+        )
 
         if session is None:
             await websocket.send_json({

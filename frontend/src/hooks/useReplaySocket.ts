@@ -44,6 +44,8 @@ export interface ReplayDriver {
   last_lap?: { time: string; personal: boolean; overall: boolean } | null;
   /** Live only: mini-sector statuses in lap order (qualifying and practice) */
   mini_sectors?: number[];
+  /** Live only: true when an estimated position has had no recent timing anchor */
+  position_stale?: boolean;
 }
 
 export interface WeatherData {
@@ -89,6 +91,8 @@ export interface ReplayFrame {
   mini_sector_counts?: number[];
   /** Live only: whether the server's live connection gets car positions (F1 TV sign-in) */
   signed_in?: boolean;
+  /** Live only: source of car positions ("gps" from Position.z or "estimated" from timing) */
+  position_source?: "gps" | "estimated" | null;
   /** Live only: where each mini-sector ends, 0–1 along the lap, once worked out */
   mini_sector_ends?: number[];
 }

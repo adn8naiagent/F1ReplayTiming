@@ -368,6 +368,7 @@ function LiveTiming() {
     y: d.y,
     color: d.color,
     position: d.position,
+    stale: d.position_stale,
   }));
   // Sector overlay, as in replays: the focused driver's live sector colours
   const hasSectors = !isRace;
@@ -733,6 +734,17 @@ function LiveTiming() {
                   ) : (
                     <TelemetryChart visible driver={null} year={year} useImperial={settings.useImperial} />
                   )}
+                </div>
+              )}
+
+              {/* Estimated positions badge when running without live GPS (Position.z) */}
+              {live.frame?.position_source === "estimated" && !broadcastOn && trackDrivers.length > 0 && (
+                <div
+                  className="absolute bottom-2 left-3 z-20 flex items-center gap-1.5 px-2 py-1 bg-f1-card/90 border border-f1-border rounded text-[10px] font-medium text-f1-muted backdrop-blur-sm select-none"
+                  title="Car positions are estimated from free live timing data (mini-sectors, sectors, and gaps). Sign in with F1 TV for live GPS and telemetry."
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400/80" />
+                  Estimated positions
                 </div>
               )}
 

@@ -41,6 +41,7 @@ export interface DriverMarker {
   y: number;
   color: string;
   position: number | null;
+  stale?: boolean;
 }
 
 export interface Corner {
@@ -489,6 +490,9 @@ export function drawDrivers(
     const radius = isHighlighted ? 8 : 5;
 
     ctx.save();
+    if (drv.stale) {
+      ctx.globalAlpha = 0.42;
+    }
 
     // Glow effect for highlighted
     if (isHighlighted) {
@@ -514,10 +518,15 @@ export function drawDrivers(
     if (isHighlighted) {
       highlightedLabels.push({ abbr: drv.abbr, x: sx, y: sy - radius - 4 });
     } else if (showNames) {
+      ctx.save();
+      if (drv.stale) {
+        ctx.globalAlpha = 0.45;
+      }
       ctx.font = "800 10px system-ui, -apple-system, sans-serif";
       ctx.fillStyle = "#FFFFFF";
       ctx.textAlign = "center";
       ctx.fillText(drv.abbr, sx, sy - radius - 4);
+      ctx.restore();
     }
   }
 

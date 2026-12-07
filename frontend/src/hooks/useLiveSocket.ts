@@ -250,6 +250,7 @@ function toFrame(msg: any): ReplayFrame {
     mini_sector_counts: msg.mini_sector_counts,
     mini_sector_ends: msg.mini_sector_ends,
     signed_in: msg.signed_in,
+    position_source: msg.position_source ?? null,
     utc: msg.utc,
     sector_flags: msg.sector_flags,
   };

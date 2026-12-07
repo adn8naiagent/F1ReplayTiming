@@ -2,9 +2,10 @@ import asyncio
 import logging
 
 from fastapi import APIRouter, Query, HTTPException, Response
-from app_config import set_cache, validate_session
+from app_config import openf1_track_fallback_enabled, set_cache, validate_session
 from services.storage import get_json, aget_json
 from services.process import ensure_session_data
+from services import openf1_track
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["track"])
@@ -46,6 +47,14 @@ async def track_geometry(
     if data is not None:
         set_cache(response, 300)
         return data
+
+    # Free historical fallback via OpenF1 (cached per circuit) so live sessions
+    # can draw the track map even without a paid F1 TV login / FastF1 download.
+    if openf1_track_fallback_enabled():
+        data = await openf1_track.get_or_fetch_circuit_profile(year, round_num)
+        if data is not None:
+            set_cache(response, 300)
+            return data
 
     # On-demand: try to process the session via FastF1 (last resort)
     available = await ensure_session_data(year, round_num, type)

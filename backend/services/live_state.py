@@ -63,6 +63,20 @@ def _parse_remaining(remaining: str) -> float:
         return 0.0
 
 
+def _parse_lap_seconds(lap_str: str | None) -> float | None:
+    """Parse a lap time string like '1:28.456' or '88.456' into seconds."""
+    if not lap_str:
+        return None
+    try:
+        if ":" in lap_str:
+            parts = lap_str.split(":")
+            if len(parts) == 2:
+                return int(parts[0]) * 60 + float(parts[1])
+        return float(lap_str)
+    except (ValueError, IndexError):
+        return None
+
+
 def _sanitize_value(val: Any) -> Any:
     """Replace NaN / Infinity floats with None."""
     if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
@@ -103,6 +117,7 @@ class _DriverState:
         "x",
         "y",
         "relative_distance",
+        "position_stale",
         "on_track",
         "speed",
         "throttle",
@@ -154,6 +169,7 @@ class _DriverState:
         self.x: float = 0.0
         self.y: float = 0.0
         self.relative_distance: float = 0.0
+        self.position_stale: bool = False
         self.on_track: bool = False
         # Telemetry from CarData.z, only sent with an F1 TV sign-in
         self.speed: float | None = None
@@ -203,6 +219,7 @@ class _DriverState:
             "x": self.x,
             "y": self.y,
             "relative_distance": self.relative_distance,
+            "position_stale": self.position_stale,
             "speed": self.speed,
             "throttle": self.throttle,
             "brake": self.brake,
@@ -237,6 +254,8 @@ class LiveStateManager:
         track_norm: dict[str, float] | None = None,
         track_points: list[dict[str, float]] | None = None,
         clock_rate: float = 1.0,
+        estimator_profile: dict[str, Any] | None = None,
+        enable_estimator: bool = True,
     ) -> None:
         self._session_type: str = session_type
         self._pit_loss_green: float = pit_loss_green
@@ -289,6 +308,7 @@ class LiveStateManager:
         self._clock_utc: str = ""
         self._clock_update_time: float = 0.0  # monotonic time when clock was last set
         self._last_timestamp: float = 0.0
+        self._last_msg_mono: float = 0.0
         self._seen_topics: set[str] = set()
 
         # Race control messages (most recent first, capped at 50)
@@ -335,6 +355,16 @@ class LiveStateManager:
         self._session_label: str | None = None  # e.g. "United States Grand Prix, Qualifying"
         self._radio: dict[str, dict[str, Any]] = {}  # clip path -> clip
 
+        # Timing-based fallback position estimator when Position.z is unavailable
+        self._estimator = None
+        if enable_estimator and self._track_xy is not None:
+            from services.live_position_estimator import LivePositionEstimator
+            self._estimator = LivePositionEstimator(
+                track_xy=self._track_xy,
+                is_race=session_type in ("R", "S"),
+                estimator_profile=estimator_profile,
+            )
+
     # ------------------------------------------------------------------
     # Driver helpers
     # ------------------------------------------------------------------
@@ -375,6 +405,7 @@ class LiveStateManager:
             Unix epoch timestamp of when the message was received.
         """
         self._last_timestamp = timestamp
+        self._last_msg_mono = time.monotonic()
 
         if topic not in self._seen_topics:
             self._seen_topics.add(topic)
@@ -463,6 +494,10 @@ class LiveStateManager:
                 drv.last_lap = last if last["time"] else None
                 if "Value" in llt:
                     self.laps.lap_time(str(number), llt["Value"], _ts)
+                    if self._estimator is not None and not snapshot and llt["Value"]:
+                        self._estimator.on_lap_completed(
+                            str(number), _parse_lap_seconds(llt["Value"]), _ts
+                        )
 
             # Out-lap: set on pit exit, cleared once the lap is completed.
             # A lap completed in the pit lane (crossing the line on the way
@@ -483,6 +518,9 @@ class LiveStateManager:
                             and laps_done > drv._laps_completed
                             and not drv.in_pit):
                         drv.out_lap = False
+                        if self._estimator is not None and not snapshot:
+                            last_t = _parse_lap_seconds((drv.last_lap or {}).get("time"))
+                            self._estimator.on_lap_completed(str(number), last_t, _ts)
                     drv._laps_completed = laps_done
                 except (ValueError, TypeError):
                     pass
@@ -510,6 +548,24 @@ class LiveStateManager:
                 # frontend dims them rather than dropping them out of timing.
                 drv.knocked_out = bool(updates["KnockedOut"])
 
+            if self._estimator is not None:
+                if any(k in updates for k in ("InPit", "PitOut", "Retired", "KnockedOut")):
+                    self._estimator.on_pit_state(
+                        str(number),
+                        in_pit=drv.in_pit,
+                        pit_out=bool(updates.get("PitOut")),
+                        retired=drv.retired,
+                        knocked_out=drv.knocked_out,
+                        ts=_ts,
+                    )
+                if "Position" in updates or "GapToLeader" in updates or "IntervalToPositionAhead" in updates:
+                    self._estimator.on_gap_update(
+                        str(number),
+                        drv.position,
+                        _parse_gap_seconds(drv.gap),
+                        interval_s=_parse_gap_seconds(drv.interval),
+                    )
+
             # Sectors (qualifying sector indicators)
             if "Sectors" in updates:
                 sectors_raw = updates["Sectors"]
@@ -521,7 +577,13 @@ class LiveStateManager:
                     for idx_str, sec in sectors_raw.items():
                         if isinstance(sec, dict) and sec.get("Value"):
                             try:
-                                self.laps.sector(str(number), int(idx_str), str(sec["Value"]), _ts)
+                                sec_idx = int(idx_str)
+                                sec_val = str(sec["Value"])
+                                self.laps.sector(str(number), sec_idx, sec_val, _ts)
+                                if self._estimator is not None and not snapshot:
+                                    self._estimator.on_sector_completed(
+                                        str(number), sec_idx, _parse_lap_seconds(sec_val), _ts
+                                    )
                             except (TypeError, ValueError):
                                 pass
 
@@ -640,6 +702,11 @@ class LiveStateManager:
         # mini-sector ends. A message setting many at once is a snapshot
         # (connecting mid-session), not cars crossing them, so skip it.
         if 0 < len(changed) <= 2:
+            if self._estimator is not None:
+                for s_idx, g_idx in changed:
+                    self._estimator.on_mini_sector(
+                        drv.racing_number, s_idx, g_idx, self._mini_counts, ts
+                    )
             frac = self._position_at(drv.racing_number, ts)
             if frac is not None:
                 for key in changed:
@@ -1211,6 +1278,8 @@ class LiveStateManager:
         mapped = _TRACK_STATUS_MAP.get(str(status_code))
         if mapped:
             self._status = mapped
+            if self._estimator is not None:
+                self._estimator.on_track_status(mapped, _ts)
 
     # --- WeatherData --------------------------------------------------
 
@@ -1357,7 +1426,23 @@ class LiveStateManager:
         SECTOR_LINGER = 5.0
         now = time.monotonic()
 
-        self._apply_smoothed_positions()
+        position_source: str | None = None
+        if self._pos_newest is not None:
+            self._apply_smoothed_positions()
+            position_source = "gps"
+            for drv in self._drivers.values():
+                drv.position_stale = False
+        elif self._estimator is not None and self._last_msg_mono > 0:
+            est_ts = self._last_timestamp + (now - self._last_msg_mono) * self._clock_rate
+            estimated = self._estimator.estimate(est_ts)
+            for rn, pos in estimated.items():
+                drv = self._drivers.get(rn)
+                if drv is not None:
+                    drv.x = pos.x
+                    drv.y = pos.y
+                    drv.relative_distance = pos.relative_distance
+                    drv.position_stale = pos.stale
+            position_source = "estimated"
         if self.traces is not None:
             self.traces.process()
         # Mini-sectors: qualifying and practice, like replays
@@ -1418,9 +1503,16 @@ class LiveStateManager:
         # The real time (UTC, epoch seconds) of the data in this frame, so the
         # broadcast can delay it to match F1 TV's live video
         clock_offset = self._clock_offset()
+        if clock_offset is not None and self._last_timestamp:
+            frame_utc: float | None = round(self._last_timestamp - clock_offset, 2)
+        elif self._last_timestamp > 1e9:
+            frame_utc = round(self._last_timestamp, 2)
+        else:
+            frame_utc = None
         frame: dict[str, Any] = {
             "timestamp": self._last_timestamp,
-            "utc": round(self._last_timestamp - clock_offset, 2) if clock_offset is not None and self._last_timestamp else None,
+            "utc": frame_utc,
+            "position_source": position_source,
             "lap": self._current_lap,
             "total_laps": self._total_laps,
             "session_type": self._session_type,

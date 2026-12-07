@@ -1,0 +1,292 @@
+"""Unit and integration tests for timing-based live position estimation."""
+
+from __future__ import annotations
+
+import math
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from services.live_position_estimator import LivePositionEstimator, _wrap_signed
+from services.live_state import LiveStateManager
+from services.openf1_track import build_profile_from_lap
+
+
+def _circle_track(n: int = 200) -> list[dict[str, float]]:
+    angles = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+    return [
+        {"x": round(0.5 + 0.4 * math.cos(a), 5), "y": round(0.5 + 0.4 * math.sin(a), 5)}
+        for a in angles
+    ]
+
+
+def _circle_xy(n: int = 200) -> np.ndarray:
+    pts = _circle_track(n)
+    return np.array([[p["x"], p["y"]] for p in pts], dtype=np.float64)
+
+
+def test_lap_progression_and_wraparound():
+    est = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 100.0})
+    est.on_lap_completed("1", 100.0, ts=1000.0)
+
+    p0 = est.estimate(1000.0)["1"]
+    assert p0.relative_distance == pytest.approx(0.0, abs=1e-3)
+
+    # Advance 50s -> halfway around the lap
+    for step in range(1, 101):
+        p = est.estimate(1000.0 + step * 0.5)["1"]
+    assert p.relative_distance == pytest.approx(0.5, abs=0.02)
+
+    # Advance another 55s -> wraps cleanly past 1.0 to ~0.05
+    for step in range(101, 211):
+        p = est.estimate(1000.0 + step * 0.5)["1"]
+    assert p.relative_distance == pytest.approx(0.05, abs=0.03)
+
+
+def test_smooth_anchor_convergence_without_large_jump():
+    est = LivePositionEstimator(
+        _circle_xy(),
+        is_race=False,
+        estimator_profile={"ref_lap_time": 90.0, "sector_time_fracs": [0.33, 0.67]},
+    )
+    est.on_lap_completed("44", 90.0, ts=0.0)
+    est.estimate(0.0)
+
+    # Advance 25s (~0.278 of lap), then S1 completes early at 0.33 (+0.052 ahead)
+    for t in np.arange(0.5, 25.5, 0.5):
+        est.estimate(float(t))
+    before = est.estimate(25.0)["44"].relative_distance
+
+    est.on_sector_completed("44", 0, 25.0, ts=25.0)
+    after_one_tick = est.estimate(25.5)["44"].relative_distance
+
+    # Should move forward smoothly, not teleport instantaneously by >5%
+    delta = _wrap_signed(after_one_tick - before)
+    assert 0.0 < delta <= 0.055
+
+    # After 4 seconds of convergence, it should be closely locked onto the new projection
+    for t in np.arange(26.0, 29.5, 0.5):
+        pos = est.estimate(float(t))["44"]
+    expected = (0.33 + 4.0 / 90.0) % 1.0
+    assert abs(_wrap_signed(pos.relative_distance - expected)) < 0.015
+
+
+def test_track_status_pace_scaling_and_red_flag_freeze():
+    est = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 100.0})
+    est.on_lap_completed("1", 100.0, ts=0.0)
+    est.estimate(0.0)
+
+    # Safety car slows advance by ~1.6x
+    est.on_track_status("sc", ts=0.0)
+    for t in np.arange(0.5, 10.5, 0.5):
+        p_sc = est.estimate(float(t))["1"]
+    assert p_sc.relative_distance == pytest.approx(10.0 / 160.0, abs=0.01)
+
+    # Red flag freezes position
+    est.on_track_status("red", ts=10.0)
+    frozen_d = p_sc.relative_distance
+    for t in np.arange(10.5, 20.5, 0.5):
+        p_red = est.estimate(float(t))["1"]
+    assert p_red.relative_distance == pytest.approx(frozen_d, abs=1e-6)
+    assert p_red.stale is False
+
+
+def test_race_gap_fusion_orders_cars_behind_leader():
+    est = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 100.0})
+    est.on_gap_update("1", position=1, gap_s=0.0)
+    est.on_gap_update("16", position=2, gap_s=5.0)
+    est.on_gap_update("4", position=3, gap_s=12.0)
+
+    est.on_lap_completed("1", 100.0, ts=0.0)
+    for t in np.arange(0.5, 30.5, 0.5):
+        positions = est.estimate(float(t))
+
+    d1 = positions["1"].relative_distance
+    d2 = positions["16"].relative_distance
+    d3 = positions["4"].relative_distance
+
+    assert _wrap_signed(d1 - d2) == pytest.approx(0.05, abs=0.015)
+    assert _wrap_signed(d1 - d3) == pytest.approx(0.12, abs=0.015)
+
+
+def test_pit_hide_pit_out_and_stale_flag():
+    est = LivePositionEstimator(_circle_xy(), is_race=False, estimator_profile={"ref_lap_time": 90.0})
+    est.on_pit_state("55", in_pit=True, pit_out=False, retired=False, knocked_out=False, ts=0.0)
+    p_pit = est.estimate(0.0)["55"]
+    assert p_pit.x == 0.0 and p_pit.y == 0.0
+
+    # Pit out spawns car on track
+    est.on_pit_state("55", in_pit=False, pit_out=True, retired=False, knocked_out=False, ts=1.0)
+    p_out = est.estimate(1.5)["55"]
+    assert (p_out.x != 0.0 or p_out.y != 0.0) and p_out.stale is False
+
+    # No anchor for >20s -> stale flag turns True
+    for t in np.arange(2.0, 25.0, 0.5):
+        p_stale = est.estimate(float(t))["55"]
+    assert p_stale.stale is True
+
+    # New mini-sector anchor clears stale flag immediately
+    est.on_mini_sector("55", sector_idx=0, seg_idx=3, mini_counts=[8, 8, 8], ts=25.0)
+    p_fresh = est.estimate(25.5)["55"]
+    assert p_fresh.stale is False
+
+
+def test_openf1_build_profile_from_lap():
+    start = datetime(2025, 3, 15, 5, 0, 0, tzinfo=timezone.utc)
+    n = 200
+    lap_dur = 80.0
+    # Non-uniform angular velocity (faster on first half, slower on second half)
+    ts_frac = np.linspace(0.0, 1.0, n)
+    angles = 2.0 * math.pi * (0.65 * ts_frac + 0.35 * (ts_frac ** 2))
+    loc_rows = [
+        {
+            "date": (start + timedelta(seconds=float(f * lap_dur))).isoformat(),
+            "x": float(5000.0 * math.cos(a)),
+            "y": float(5000.0 * math.sin(a)),
+            "z": 100.0,
+        }
+        for f, a in zip(ts_frac, angles)
+    ]
+    lap_row = {
+        "lap_duration": lap_dur,
+        "duration_sector_1": 24.0,
+        "duration_sector_2": 32.0,
+        "duration_sector_3": 24.0,
+    }
+
+    profile = build_profile_from_lap(loc_rows, lap_row, circuit_name="Test Circuit")
+    assert profile is not None
+    assert len(profile["track_points"]) == 360
+    assert profile["source"] == "openf1"
+    ep = profile["estimator_profile"]
+    assert ep["ref_lap_time"] == pytest.approx(80.0)
+    assert ep["sector_time_fracs"] == [0.3, 0.7]
+    lut = ep["time_to_dist"]
+    assert len(lut) == 201
+    assert lut[0] == 0.0 and lut[-1] == 1.0
+    assert all(lut[i] <= lut[i + 1] for i in range(len(lut) - 1))
+
+
+def test_live_state_manager_fallback_and_gps_priority():
+    track_pts = _circle_track(200)
+    norm = {"x_min": -1000.0, "y_min": -1000.0, "scale": 2000.0}
+    sm = LiveStateManager(
+        session_type="R",
+        track_norm=norm,
+        track_points=track_pts,
+        clock_rate=1.0,
+        enable_estimator=True,
+    )
+
+    t0 = 1_750_000_000.0
+    sm.process_message("DriverList", {"1": {"Tla": "VER", "TeamName": "Red Bull", "TeamColour": "3671C6"}}, t0)
+    # Initial snapshot
+    sm.process_message("TimingData", {"Lines": {"1": {"Position": "1", "NumberOfLaps": 1}}}, t0)
+    # Mini-sector crossing (free feed, no Position.z)
+    sm.process_message(
+        "TimingData",
+        {"Lines": {"1": {"Sectors": {"0": {"Segments": {"2": {"Status": 2049}}}}}}},
+        t0 + 2.0,
+    )
+
+    frame_est = sm.get_frame()
+    assert frame_est["position_source"] == "estimated"
+    assert frame_est["utc"] is not None
+    ver = frame_est["drivers"][0]
+    assert ver["abbr"] == "VER"
+    assert ver["x"] != 0.0 or ver["y"] != 0.0
+
+    # Once real Position arrives (decompressed from Position.z), GPS takes over immediately
+    sm.process_message(
+        "Position",
+        {
+            "Position": [
+                {
+                    "Timestamp": "2025-06-15T12:00:05.000Z",
+                    "Entries": {"1": {"X": 800, "Y": 0, "Z": 0, "Status": "OnTrack"}},
+                }
+            ]
+        },
+        t0 + 5.0,
+    )
+    frame_gps = sm.get_frame()
+    assert frame_gps["position_source"] == "gps"
+    assert frame_gps["drivers"][0]["position_stale"] is False
+
+
+def test_distance_space_minisector_mapping():
+    # Non-uniform time_to_dist: fast first half (covers 70% of distance in 50% of time)
+    tau_grid = np.linspace(0.0, 1.0, 101)
+    d_lut = np.where(tau_grid <= 0.5, tau_grid * 1.4, 0.7 + (tau_grid - 0.5) * 0.6)
+    est = LivePositionEstimator(
+        _circle_xy(),
+        is_race=True,
+        estimator_profile={
+            "ref_lap_time": 100.0,
+            "sector_time_fracs": [0.5, 0.75],
+            "sector_dist_fracs": [0.70, 0.85],
+            "time_to_dist": d_lut.tolist(),
+        },
+        anchor_latency_s=0.0,
+    )
+    # Halfway through Sector 1 by *distance* (seg 3 of 8 -> 4/8 = 0.5 of 0.70 = 0.35 dist)
+    est.on_mini_sector("1", sector_idx=0, seg_idx=3, mini_counts=[8, 4, 4], ts=25.0)
+    pos = est.estimate(25.0)["1"]
+    assert pos.relative_distance == pytest.approx(0.35, abs=0.015)
+
+
+def test_lapped_car_interval_fusion():
+    est = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 100.0})
+    est.on_gap_update("1", position=1, gap_s=0.0)
+    est.on_gap_update("10", position=15, gap_s=None, interval_s=None)
+    est.on_gap_update("20", position=16, gap_s=None, interval_s=4.0)
+
+    est.on_lap_completed("1", 100.0, ts=0.0)
+    est.on_lap_completed("10", 100.0, ts=20.0)
+    for t in np.arange(20.5, 40.5, 0.5):
+        positions = est.estimate(float(t))
+
+    d10 = positions["10"].relative_distance
+    d20 = positions["20"].relative_distance
+    assert _wrap_signed(d10 - d20) == pytest.approx(0.04, abs=0.015)
+
+
+def test_red_flag_tracks_returning_car_and_freezes_stopped_car():
+    est = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 100.0}, anchor_latency_s=0.0)
+    est.on_lap_completed("1", 100.0, ts=0.0)
+    est.on_lap_completed("2", 100.0, ts=0.0)
+    est.estimate(10.0)
+
+    est.on_track_status("red", ts=10.0)
+    # Car 1 receives a new mini-sector while driving back to pits; car 2 does not
+    est.on_mini_sector("1", sector_idx=0, seg_idx=3, mini_counts=[8, 8, 8], ts=12.0)
+    p1_a = est.estimate(12.5)["1"].relative_distance
+    p2_a = est.estimate(12.5)["2"].relative_distance
+    for t in np.arange(13.0, 18.0, 0.5):
+        out = est.estimate(float(t))
+    assert _wrap_signed(out["1"].relative_distance - p1_a) > 0.01
+    assert out["2"].relative_distance == pytest.approx(p2_a, abs=1e-6)
+
+
+def test_quali_adaptive_cooldown_pace():
+    est = LivePositionEstimator(_circle_xy(), is_race=False, estimator_profile={"ref_lap_time": 100.0}, anchor_latency_s=0.0)
+    est.on_lap_completed("44", 100.0, ts=0.0)
+    est.estimate(0.0)
+    # Driver crawls at ~1.73x pace between mini-sectors (1/24 = 0.0417 lap takes 7.2s instead of 4.17s)
+    for seg_idx, ts in ((0, 7.2), (1, 14.4), (2, 21.6)):
+        for t in np.arange(ts - 6.7, ts, 0.5):
+            est.estimate(float(t))
+        est.on_mini_sector("44", sector_idx=0, seg_idx=seg_idx, mini_counts=[8, 8, 8], ts=ts)
+        est.estimate(ts)
+    p_start = est.estimate(21.6)["44"].relative_distance
+    for t in np.arange(22.1, 32.1, 0.5):
+        p_end = est.estimate(float(t))["44"].relative_distance
+    # Over 10s at ~1.6-1.7x pace, advance should be well below normal 0.10 lap
+    assert _wrap_signed(p_end - p_start) < 0.075
