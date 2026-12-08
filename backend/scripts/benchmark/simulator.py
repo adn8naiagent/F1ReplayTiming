@@ -538,6 +538,101 @@ def _build_pit_and_lap_context(
     return pit_intervals, lap_windows, events
 
 
+def _build_status_and_gap_events(
+    rc_rows: list[dict[str, Any]],
+    pos_rows: list[dict[str, Any]],
+    intervals: list[dict[str, Any]],
+    is_race: bool,
+) -> tuple[list[tuple[float, str]], list[tuple[float, str, tuple[Any, ...]]]]:
+    """Build track-status timeline plus chronological status and position/gap events."""
+    events: list[tuple[float, str, tuple[Any, ...]]] = []
+    status_timeline: list[tuple[float, str]] = []
+    cur_st = "green"
+    for rc in sorted(rc_rows, key=lambda r: str(r.get("date") or "")):
+        dt = _parse_iso(rc.get("date"))
+        if dt is None:
+            continue
+        new_st = parse_race_control_status(rc, cur_st)
+        if new_st is not None and new_st != cur_st:
+            cur_st = new_st
+            status_timeline.append((dt.timestamp(), new_st))
+            events.append((dt.timestamp(), "status", (new_st,)))
+
+    pos_by_drv_latest: dict[str, int] = {}
+    gap_by_drv_latest: dict[str, float | None] = {}
+    int_by_drv_latest: dict[str, float | None] = {}
+    pos_events_raw: list[tuple[float, str, int | None, Any, Any, bool]] = []
+    for pr in pos_rows:
+        dt = _parse_iso(pr.get("date"))
+        dn = pr.get("driver_number")
+        pos = pr.get("position")
+        if dt is None or dn is None or pos is None:
+            continue
+        pos_events_raw.append((dt.timestamp(), str(dn), int(pos), None, None, False))
+
+    if is_race:
+        for iv in intervals:
+            dt = _parse_iso(iv.get("date"))
+            dn = iv.get("driver_number")
+            if dt is None or dn is None:
+                continue
+            pos_events_raw.append((dt.timestamp(), str(dn), None, iv.get("gap_to_leader"), iv.get("interval"), True))
+
+    pos_events_raw.sort(key=lambda e: e[0])
+    for ts_e, rn, pos_v, raw_gap, raw_int, has_gap in pos_events_raw:
+        if pos_v is not None:
+            pos_by_drv_latest[rn] = pos_v
+        if has_gap:
+            gap_by_drv_latest[rn] = parse_openf1_gap(raw_gap)
+            int_by_drv_latest[rn] = parse_openf1_gap(raw_int)
+        events.append(
+            (
+                ts_e,
+                "gap",
+                (
+                    rn,
+                    pos_by_drv_latest.get(rn),
+                    gap_by_drv_latest.get(rn),
+                    int_by_drv_latest.get(rn),
+                    has_gap and (raw_gap is not None and "LAP" in str(raw_gap).upper()),
+                ),
+            )
+        )
+    return status_timeline, events
+
+
+def _interpolate_ground_truth(
+    eval_ts_arr: np.ndarray,
+    trajs: dict[str, dict[str, np.ndarray]],
+    pit_intervals: dict[str, list[tuple[float, float]]],
+    is_race: bool,
+    status_at_fn: Any,
+) -> dict[str, dict[str, np.ndarray]]:
+    """Pre-interpolate ground-truth (x, y, d) and independent GPS pit mask onto eval ticks."""
+    gt_interp: dict[str, dict[str, np.ndarray]] = {}
+    if len(eval_ts_arr) == 0:
+        return gt_interp
+    for rn, tr in trajs.items():
+        ts_s = tr["ts"]
+        idx = np.searchsorted(ts_s, eval_ts_arr)
+        idx_l = np.clip(idx - 1, 0, len(ts_s) - 1)
+        idx_r = np.clip(idx, 0, len(ts_s) - 1)
+        gap_nearest = np.minimum(np.abs(eval_ts_arr - ts_s[idx_l]), np.abs(ts_s[idx_r] - eval_ts_arr))
+        valid = (eval_ts_arr >= ts_s[0]) & (eval_ts_arr <= ts_s[-1]) & (gap_nearest <= 2.5)
+        if not np.any(valid):
+            continue
+        gt_interp[rn] = {
+            "valid": valid,
+            "x": np.interp(eval_ts_arr, ts_s, tr["x"]),
+            "y": np.interp(eval_ts_arr, ts_s, tr["y"]),
+            "d": interpolate_circular_d(eval_ts_arr, ts_s, tr["d"]),
+            "in_pit": _compute_gt_in_pit_mask(
+                eval_ts_arr, tr, pit_intervals.get(rn, []), is_race=is_race, status_at_fn=status_at_fn
+            ),
+        }
+    return gt_interp
+
+
 def simulate_openf1_session(
     session_dir: Path,
     mode: str = "real_openf1",
@@ -588,62 +683,8 @@ def simulate_openf1_session(
 
     # 2. Build free-tier event timeline from the start of the session
     pit_intervals, lap_windows, events = _build_pit_and_lap_context(laps, pit_rows, is_race=is_race)
-
-    # Track status events from race_control
-    status_timeline: list[tuple[float, str]] = []
-    cur_st = "green"
-    for rc in sorted(rc_rows, key=lambda r: str(r.get("date") or "")):
-        dt = _parse_iso(rc.get("date"))
-        if dt is None:
-            continue
-        new_st = parse_race_control_status(rc, cur_st)
-        if new_st is not None and new_st != cur_st:
-            cur_st = new_st
-            status_timeline.append((dt.timestamp(), new_st))
-            events.append((dt.timestamp(), "status", (new_st,)))
-
-    # Race positions, gaps, and intervals
-    pos_by_drv_latest: dict[str, int] = {}
-    gap_by_drv_latest: dict[str, float | None] = {}
-    int_by_drv_latest: dict[str, float | None] = {}
-    pos_events_raw: list[tuple[float, str, int | None, Any, Any, bool]] = []
-    for pr in pos_rows:
-        dt = _parse_iso(pr.get("date"))
-        dn = pr.get("driver_number")
-        pos = pr.get("position")
-        if dt is None or dn is None or pos is None:
-            continue
-        pos_events_raw.append((dt.timestamp(), str(dn), int(pos), None, None, False))
-
-    if is_race:
-        for iv in intervals:
-            dt = _parse_iso(iv.get("date"))
-            dn = iv.get("driver_number")
-            if dt is None or dn is None:
-                continue
-            pos_events_raw.append((dt.timestamp(), str(dn), None, iv.get("gap_to_leader"), iv.get("interval"), True))
-
-    pos_events_raw.sort(key=lambda e: e[0])
-    for ts_e, rn, pos_v, raw_gap, raw_int, has_gap in pos_events_raw:
-        if pos_v is not None:
-            pos_by_drv_latest[rn] = pos_v
-        if has_gap:
-            gap_by_drv_latest[rn] = parse_openf1_gap(raw_gap)
-            int_by_drv_latest[rn] = parse_openf1_gap(raw_int)
-        events.append(
-            (
-                ts_e,
-                "gap",
-                (
-                    rn,
-                    pos_by_drv_latest.get(rn),
-                    gap_by_drv_latest.get(rn),
-                    int_by_drv_latest.get(rn),
-                    has_gap and (raw_gap is not None and "LAP" in str(raw_gap).upper()),
-                ),
-            )
-        )
-
+    status_timeline, extra_events = _build_status_and_gap_events(rc_rows, pos_rows, intervals, is_race=is_race)
+    events.extend(extra_events)
     events.sort(key=lambda e: e[0])
 
     # Determine evaluation ticks (2 Hz) across all windows
@@ -669,30 +710,8 @@ def simulate_openf1_session(
                 break
         return st
 
-    # Pre-interpolate ground truth onto evaluation ticks per driver
     eval_ts_arr = np.array([t for t, _ in eval_ticks], dtype=np.float64)
-    gt_interp: dict[str, dict[str, np.ndarray]] = {}
-    for rn, tr in trajs.items():
-        if len(eval_ts_arr) == 0:
-            continue
-        ts_s = tr["ts"]
-        # Valid only where eval_t falls within [ts_s[0], ts_s[-1]] and nearest sample <= 2.5s
-        idx = np.searchsorted(ts_s, eval_ts_arr)
-        idx_l = np.clip(idx - 1, 0, len(ts_s) - 1)
-        idx_r = np.clip(idx, 0, len(ts_s) - 1)
-        gap_nearest = np.minimum(np.abs(eval_ts_arr - ts_s[idx_l]), np.abs(ts_s[idx_r] - eval_ts_arr))
-        valid = (eval_ts_arr >= ts_s[0]) & (eval_ts_arr <= ts_s[-1]) & (gap_nearest <= 2.5)
-        if not np.any(valid):
-            continue
-        gt_interp[rn] = {
-            "valid": valid,
-            "x": np.interp(eval_ts_arr, ts_s, tr["x"]),
-            "y": np.interp(eval_ts_arr, ts_s, tr["y"]),
-            "d": interpolate_circular_d(eval_ts_arr, ts_s, tr["d"]),
-            "in_pit": _compute_gt_in_pit_mask(
-                eval_ts_arr, tr, pit_intervals.get(rn, []), is_race=is_race, status_at_fn=_status_at
-            ),
-        }
+    gt_interp = _interpolate_ground_truth(eval_ts_arr, trajs, pit_intervals, is_race=is_race, status_at_fn=_status_at)
 
     # Diagnostic: actual race median green lap time & pit exit true distances
     green_lap_durs: list[float] = []

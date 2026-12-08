@@ -41,77 +41,40 @@ def _regime_table(regimes: dict[str, dict[str, Any]], group: str, label: str) ->
     return lines
 
 
-def write_benchmark_outputs(
-    evaluations: list[dict[str, Any]],
-    out_dir: Path,
-) -> dict[str, Path]:
-    """Write ``results.json``, ``per_track_summary.csv``, and ``report.md``."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+_CSV_FIELDNAMES = [
+    "slug",
+    "event_name",
+    "year",
+    "session_code",
+    "mode",
+    "full_race",
+    "latency_s",
+    "track_length_m",
+    "mini_total",
+    "samples",
+    "median_pct",
+    "mean_pct",
+    "p95_pct",
+    "p99_pct",
+    "median_m",
+    "p95_m",
+    "signed_bias_median_pct",
+    "xy_median_norm",
+    "coverage_pct",
+    "stale_pct",
+    "false_on_track_pct",
+    "ordering_accuracy_pct",
+    "backward_step_rate",
+    "jump_2_5pct_rate",
+    "jump_5pct_rate",
+    "pit_exit_true_dist_median",
+    "quali_to_race_pace_ratio",
+]
 
-    # Group evaluations by real-world suite
-    race_real = [e for e in evaluations if e["session_code"] == "R" and e["mode"] != "jsonstream" and not e["full_race"]]
-    race_full_real = [e for e in evaluations if e["session_code"] == "R" and e["mode"] != "jsonstream" and e["full_race"]]
-    sprint_real = [e for e in evaluations if e["session_code"] == "S" and e["mode"] != "jsonstream"]
-    quali_real = [e for e in evaluations if e["session_code"] == "Q" and e["mode"] != "jsonstream"]
-    sq_real = [e for e in evaluations if e["session_code"] == "SQ" and e["mode"] != "jsonstream"]
-    jsonstream_evals = [e for e in evaluations if e["mode"] == "jsonstream"]
 
-    aggregates = {
-        "race_real": aggregate_evaluations(race_real),
-        "race_full_real": aggregate_evaluations(race_full_real),
-        "sprint_real": aggregate_evaluations(sprint_real),
-        "quali_real": aggregate_evaluations(quali_real),
-        "sprint_quali_real": aggregate_evaluations(sq_real),
-        "jsonstream": aggregate_evaluations(jsonstream_evals),
-    }
-
-    # 1. results.json
-    results_path = out_dir / "results.json"
-    results_path.write_text(
-        json.dumps(
-            {
-                "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-                "aggregates": aggregates,
-                "evaluations": evaluations,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-
-    # 2. per_track_summary.csv
-    csv_path = out_dir / "per_track_summary.csv"
-    fieldnames = [
-        "slug",
-        "event_name",
-        "year",
-        "session_code",
-        "mode",
-        "full_race",
-        "latency_s",
-        "track_length_m",
-        "mini_total",
-        "samples",
-        "median_pct",
-        "mean_pct",
-        "p95_pct",
-        "p99_pct",
-        "median_m",
-        "p95_m",
-        "signed_bias_median_pct",
-        "xy_median_norm",
-        "coverage_pct",
-        "stale_pct",
-        "false_on_track_pct",
-        "ordering_accuracy_pct",
-        "backward_step_rate",
-        "jump_2_5pct_rate",
-        "jump_5pct_rate",
-        "pit_exit_true_dist_median",
-        "quali_to_race_pace_ratio",
-    ]
+def _write_summary_csv(evaluations: list[dict[str, Any]], csv_path: Path) -> None:
     with csv_path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=_CSV_FIELDNAMES)
         writer.writeheader()
         for e in evaluations:
             ov = e.get("overall") or {}
@@ -150,7 +113,15 @@ def write_benchmark_outputs(
                 }
             )
 
-    # 3. report.md (ordered by user priority: Smoothness -> Ordering -> Accuracy -> Coverage)
+
+def _render_markdown_report(
+    aggregates: dict[str, dict[str, Any]],
+    race_real: list[dict[str, Any]],
+    race_full_real: list[dict[str, Any]],
+    sprint_real: list[dict[str, Any]],
+    quali_real: list[dict[str, Any]],
+    sq_real: list[dict[str, Any]],
+) -> str:
     lines: list[str] = [
         "# Live Position Estimator — Real-World Historical Benchmark Report",
         "",
@@ -187,7 +158,6 @@ def write_benchmark_outputs(
         )
     lines.append("")
 
-    # Per-Track Race Leaderboard
     if race_real:
         sorted_tracks = sorted(race_real, key=lambda e: e["overall"].get("median_pct", 999.0))
         lines.extend(
@@ -199,9 +169,7 @@ def write_benchmark_outputs(
             ]
         )
         for rank, e in enumerate(sorted_tracks, start=1):
-            ov = e["overall"]
-            sm = e["smoothness"]
-            cov = e["coverage"]
+            ov, sm, cov = e["overall"], e["smoothness"], e["coverage"]
             pit_str = f"{e['pit_exit_true_dist_median'] * 100:.1f}%" if e.get("pit_exit_true_dist_median") is not None else "—"
             lines.append(
                 f"| {rank} | {e['event_name']} (`{e['slug']}`) | {e['track_length_m']:.0f} m | "
@@ -213,7 +181,6 @@ def write_benchmark_outputs(
             )
         lines.append("")
 
-    # Full-Race Completeness Table
     if race_full_real:
         lines.extend(
             [
@@ -234,7 +201,6 @@ def write_benchmark_outputs(
             )
         lines.append("")
 
-    # Sprint Table
     if sprint_real:
         lines.extend(
             [
@@ -254,7 +220,6 @@ def write_benchmark_outputs(
             )
         lines.append("")
 
-    # Qualifying & Sprint Qualifying Tables
     for label, subset in (("Qualifying (`Q`)", quali_real), ("Sprint Qualifying (`SQ`)", sq_real)):
         if not subset:
             continue
@@ -276,18 +241,20 @@ def write_benchmark_outputs(
             )
         lines.append("")
 
-    # Regime Breakdowns for primary Race suite
     primary = aggregates["race_real"]
     if primary.get("tracks_count", 0) > 0:
         lines.append("## Regime Breakdowns (Race — Real OpenF1 Inputs)")
         lines.append("")
         regs = primary.get("regimes") or {}
-        lines.extend(_regime_table(regs, "track_status", "Track Status"))
-        lines.extend(_regime_table(regs, "lap_phase", "Lap Phase"))
-        lines.extend(_regime_table(regs, "position_group", "Position Group"))
-        lines.extend(_regime_table(regs, "speed_regime", "Speed Regime"))
-        lines.extend(_regime_table(regs, "sector", "Sector"))
-        lines.extend(_regime_table(regs, "diagnostics", "Diagnostics"))
+        for grp, lbl in (
+            ("track_status", "Track Status"),
+            ("lap_phase", "Lap Phase"),
+            ("position_group", "Position Group"),
+            ("speed_regime", "Speed Regime"),
+            ("sector", "Sector"),
+            ("diagnostics", "Diagnostics"),
+        ):
+            lines.extend(_regime_table(regs, grp, lbl))
 
         obs = primary.get("observed_diagnostics") or {}
         sc_default = _STATUS_PACE.get("sc", 1.48)
@@ -296,7 +263,7 @@ def write_benchmark_outputs(
             [
                 "### Observed Physical Constants vs. Estimator Defaults",
                 "",
-                f"- **Observed Pit Exit Distance** (vs hardcoded `3.0%`): median `{_fmt(obs.get('pit_exit_dist_median') * 100 if obs.get('pit_exit_dist_median') is not None else None, '%')}`, range `{obs.get('pit_exit_dist_range')}`",
+                f"- **Observed Pit Exit Distance** (vs default `5.5%`): median `{_fmt(obs.get('pit_exit_dist_median') * 100 if obs.get('pit_exit_dist_median') is not None else None, '%')}`, range `{obs.get('pit_exit_dist_range')}`",
                 f"- **Qualifying-to-Race Median Lap Ratio**: `{_fmt(obs.get('quali_to_race_pace_ratio_median'))}x`",
                 f"- **Observed Safety Car Pace Ratio** (vs estimator default `{sc_default:.2f}x`): `{_fmt(obs.get('sc_pace_ratio_median'))}x`",
                 f"- **Observed VSC Pace Ratio** (vs estimator default `{vsc_default:.2f}x`): `{_fmt(obs.get('vsc_pace_ratio_median'))}x`",
@@ -304,8 +271,53 @@ def write_benchmark_outputs(
             ]
         )
 
+    return "\n".join(lines)
+
+
+def write_benchmark_outputs(
+    evaluations: list[dict[str, Any]],
+    out_dir: Path,
+) -> dict[str, Path]:
+    """Write ``results.json``, ``per_track_summary.csv``, and ``report.md``."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    race_real = [e for e in evaluations if e["session_code"] == "R" and e["mode"] != "jsonstream" and not e["full_race"]]
+    race_full_real = [e for e in evaluations if e["session_code"] == "R" and e["mode"] != "jsonstream" and e["full_race"]]
+    sprint_real = [e for e in evaluations if e["session_code"] == "S" and e["mode"] != "jsonstream"]
+    quali_real = [e for e in evaluations if e["session_code"] == "Q" and e["mode"] != "jsonstream"]
+    sq_real = [e for e in evaluations if e["session_code"] == "SQ" and e["mode"] != "jsonstream"]
+    jsonstream_evals = [e for e in evaluations if e["mode"] == "jsonstream"]
+
+    aggregates = {
+        "race_real": aggregate_evaluations(race_real),
+        "race_full_real": aggregate_evaluations(race_full_real),
+        "sprint_real": aggregate_evaluations(sprint_real),
+        "quali_real": aggregate_evaluations(quali_real),
+        "sprint_quali_real": aggregate_evaluations(sq_real),
+        "jsonstream": aggregate_evaluations(jsonstream_evals),
+    }
+
+    results_path = out_dir / "results.json"
+    results_path.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+                "aggregates": aggregates,
+                "evaluations": evaluations,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    csv_path = out_dir / "per_track_summary.csv"
+    _write_summary_csv(evaluations, csv_path)
+
     report_path = out_dir / "report.md"
-    report_path.write_text("\n".join(lines), encoding="utf-8")
+    report_path.write_text(
+        _render_markdown_report(aggregates, race_real, race_full_real, sprint_real, quali_real, sq_real),
+        encoding="utf-8",
+    )
 
     return {
         "results_json": results_path,
