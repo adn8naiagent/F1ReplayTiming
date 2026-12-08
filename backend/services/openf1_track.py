@@ -19,7 +19,9 @@ import asyncio
 import json
 import logging
 import re
+import time
 import unicodedata
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -38,12 +40,21 @@ _HTTP_TIMEOUT = 10.0
 _HISTORICAL_MARGIN = timedelta(minutes=45)
 
 _fetch_locks: dict[str, asyncio.Lock] = {}
+_failed_fetch_until: dict[str, float] = {}
+_FAILURE_COOLDOWN_S = 300.0
+
+# Canonicalize schedule location renames across seasons (e.g. 2025 -> 2026)
+_SLUG_ALIASES: dict[str, str] = {
+    "monte-carlo": "monaco",
+    "yas-marina": "yas-island",
+}
 
 
 def _slugify(value: str) -> str:
     norm = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
     slug = re.sub(r"[^a-z0-9]+", "-", norm.lower()).strip("-")
-    return slug or "circuit"
+    slug = slug or "circuit"
+    return _SLUG_ALIASES.get(slug, slug)
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -103,12 +114,27 @@ def get_cached_circuit_profile(year: int, round_num: int) -> dict[str, Any] | No
     return storage.get_json(cache_path(info["slug"]))
 
 
+def _infer_mini_counts(laps: list[dict[str, Any]]) -> list[int] | None:
+    counts: list[int] = []
+    for key in ("segments_sector_1", "segments_sector_2", "segments_sector_3"):
+        c: Counter[int] = Counter()
+        for lap in laps:
+            segs = lap.get(key)
+            if isinstance(segs, list) and len(segs) >= 3:
+                c[len(segs)] += 1
+        if not c:
+            return None
+        counts.append(c.most_common(1)[0][0])
+    return counts
+
+
 def build_profile_from_lap(
     location_rows: list[dict[str, Any]],
     lap_row: dict[str, Any],
     circuit_name: str,
     num_track_points: int = 360,
     lut_size: int = 201,
+    mini_counts: list[int] | None = None,
 ) -> dict[str, Any] | None:
     """Build a ``track.json``-compatible dict + ``estimator_profile`` from one
     clean historical OpenF1 lap.
@@ -146,6 +172,25 @@ def build_profile_from_lap(
     ts, xs, ys = ts[keep], xs[keep], ys[keep]
     if len(ts) < 40:
         return None
+
+    # Interpolate exact Start/Finish endpoints [start_ts, start_ts + lap_duration]
+    # when bracketed by location samples, eliminating systematic S/F phase shift
+    # and wrap-around overshoot.
+    start_dt = _parse_iso(lap_row.get("date_start"))
+    if start_dt is not None:
+        t0 = start_dt.timestamp()
+        t1 = t0 + float(lap_duration)
+        if ts[0] <= t0 + 1.0 and ts[-1] >= t1 - 1.0 and t1 > t0 + 10.0:
+            x0 = float(np.interp(t0, ts, xs))
+            y0 = float(np.interp(t0, ts, ys))
+            x1 = float(np.interp(t1, ts, xs))
+            y1 = float(np.interp(t1, ts, ys))
+            inner = (ts > t0 + 1e-4) & (ts < t1 - 1e-4)
+            ts = np.concatenate(([t0], ts[inner], [t1]))
+            xs = np.concatenate(([x0], xs[inner], [x1]))
+            ys = np.concatenate(([y0], ys[inner], [y1]))
+            if len(ts) < 40:
+                return None
 
     # Normalize raw coordinates with 5% padding (matches live_state.py)
     x_min_raw, x_max_raw = float(xs.min()), float(xs.max())
@@ -211,6 +256,16 @@ def build_profile_from_lap(
     s1_d = float(np.interp(s1_t, tau_grid, d_lut))
     s2_d = float(np.interp(s2_t, tau_grid, d_lut))
 
+    est_profile: dict[str, Any] = {
+        "ref_lap_time": round(float(lap_duration), 3),
+        "sector_time_fracs": [round(s1_t, 4), round(s2_t, 4)],
+        "sector_dist_fracs": [round(s1_d, 4), round(s2_d, 4)],
+        "time_to_dist": [round(float(v), 5) for v in d_lut],
+        "pit_exit_dist": 0.055,
+    }
+    if mini_counts and len(mini_counts) == 3 and all(c >= 3 for c in mini_counts):
+        est_profile["mini_counts"] = [int(c) for c in mini_counts]
+
     return {
         "track_points": track_points,
         "norm": {
@@ -221,20 +276,19 @@ def build_profile_from_lap(
         "rotation": 0.0,
         "circuit_name": circuit_name,
         "source": "openf1",
-        "estimator_profile": {
-            "ref_lap_time": round(float(lap_duration), 3),
-            "sector_time_fracs": [round(s1_t, 4), round(s2_t, 4)],
-            "sector_dist_fracs": [round(s1_d, 4), round(s2_d, 4)],
-            "time_to_dist": [round(float(v), 5) for v in d_lut],
-            "pit_exit_dist": 0.03,
+        "sector_boundaries": {
+            "s1_end": max(1, min(num_track_points - 2, round(s1_d * num_track_points))),
+            "s2_end": max(2, min(num_track_points - 1, round(s2_d * num_track_points))),
+            "total": num_track_points,
         },
+        "estimator_profile": est_profile,
     }
 
 
-def _pick_historical_session(sessions: list[dict[str, Any]], now_utc: datetime) -> dict[str, Any] | None:
-    """Pick the most recent completed session well outside OpenF1's live window."""
+def _rank_historical_sessions(sessions: list[dict[str, Any]], now_utc: datetime) -> list[dict[str, Any]]:
+    """Return completed sessions well outside OpenF1's live window, ordered by preference."""
     cutoff = now_utc - _HISTORICAL_MARGIN
-    priority = {"Qualifying": 0, "Race": 1, "Sprint Qualifying": 2, "Sprint": 3}
+    priority = {"Qualifying": 0, "Race": 1, "Sprint Qualifying": 2, "Sprint": 3, "Practice 3": 4, "Practice 2": 5}
 
     eligible: list[tuple[int, int, datetime, dict[str, Any]]] = []
     for s in sessions:
@@ -247,10 +301,14 @@ def _pick_historical_session(sessions: list[dict[str, Any]], now_utc: datetime) 
         year = int(s.get("year") or 0)
         eligible.append((-year, priority.get(name, 10), end_dt, s))
 
-    if not eligible:
-        return None
     eligible.sort(key=lambda item: (item[0], item[1], -item[2].timestamp()))
-    return eligible[0][3]
+    return [item[3] for item in eligible]
+
+
+def _pick_historical_session(sessions: list[dict[str, Any]], now_utc: datetime) -> dict[str, Any] | None:
+    """Pick the most recent completed session well outside OpenF1's live window."""
+    ranked = _rank_historical_sessions(sessions, now_utc)
+    return ranked[0] if ranked else None
 
 
 def _pick_clean_lap(laps: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -285,6 +343,46 @@ def _pick_clean_lap(laps: list[dict[str, Any]]) -> dict[str, Any] | None:
     return candidates[idx]
 
 
+async def _get_with_retry(client: httpx.AsyncClient, url: str, params: dict[str, Any] | None = None) -> httpx.Response | None:
+    """Polite async GET with short retry on transient 429/5xx/network errors."""
+    backoff = 1.0
+    for attempt in range(3):
+        try:
+            resp = await client.get(url, params=params)
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            if attempt == 2:
+                logger.debug("OpenF1 transport error on %s: %s", url, e)
+                return None
+            await asyncio.sleep(backoff)
+            backoff *= 2.0
+            continue
+        if resp.status_code == 200:
+            return resp
+        if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+            await asyncio.sleep(backoff)
+            backoff *= 2.0
+            continue
+        return resp
+    return None
+
+
+def _filter_sessions_by_location(rows: list[dict[str, Any]], location: str) -> list[dict[str, Any]]:
+    """Disambiguate country-level OpenF1 results so multi-race countries
+    (USA, Italy, Spain) never return a different circuit."""
+    if not location:
+        return rows
+    loc_slug = _slugify(location)
+    matched = [
+        r for r in rows
+        if isinstance(r, dict) and (
+            loc_slug in _slugify(str(r.get("location") or ""))
+            or _slugify(str(r.get("location") or "")) in loc_slug
+            or loc_slug in _slugify(str(r.get("circuit_short_name") or ""))
+        )
+    ]
+    return matched
+
+
 async def fetch_circuit_profile_from_openf1(
     location: str,
     country: str,
@@ -294,75 +392,92 @@ async def fetch_circuit_profile_from_openf1(
     """Fetch one historical lap from OpenF1's free API and build a circuit profile."""
     now_utc = datetime.now(timezone.utc)
     async with httpx.AsyncClient(base_url=OPENF1_BASE_URL, timeout=_HTTP_TIMEOUT) as client:
-        session: dict[str, Any] | None = None
+        candidate_sessions: list[dict[str, Any]] = []
+        seen_keys: set[Any] = set()
         for search_year in (year, year - 1, year - 2):
             if search_year < 2023:
                 continue
-            for param_key, param_val in (("location", location), ("country_name", country)):
-                if not param_val:
+            queries: list[tuple[str, str]] = []
+            if location:
+                queries.append(("location", location))
+                if " " in location:
+                    queries.append(("location", location.split()[0]))
+            if country:
+                queries.append(("country_name", country))
+            for param_key, param_val in queries:
+                resp = await _get_with_retry(client, "/sessions", params={"year": search_year, param_key: param_val})
+                if resp is None or resp.status_code != 200:
                     continue
-                try:
-                    resp = await client.get("/sessions", params={"year": search_year, param_key: param_val})
-                    if resp.status_code != 200:
+                rows = resp.json()
+                if not isinstance(rows, list) or not rows:
+                    continue
+                if param_key == "country_name":
+                    rows = _filter_sessions_by_location(rows, location)
+                    if not rows:
                         continue
-                    rows = resp.json()
-                    if isinstance(rows, list) and rows:
-                        session = _pick_historical_session(rows, now_utc)
-                        if session:
-                            break
-                except Exception as e:
-                    logger.debug("OpenF1 /sessions lookup failed (%s=%s): %s", param_key, param_val, e)
-            if session:
+                for sess in _rank_historical_sessions(rows, now_utc):
+                    skey = sess.get("session_key")
+                    if skey not in seen_keys:
+                        seen_keys.add(skey)
+                        candidate_sessions.append(sess)
+                if candidate_sessions:
+                    break
+            if candidate_sessions:
                 break
 
-        if not session:
+        if not candidate_sessions:
             logger.info("No completed historical OpenF1 session found for %s", circuit_name)
             return None
 
-        session_key = session["session_key"]
-        try:
-            laps_resp = await client.get("/laps", params={"session_key": session_key})
-            if laps_resp.status_code != 200:
-                return None
+        # Try eligible sessions in priority order (falls back if top session lacks /laps or /location)
+        for session in candidate_sessions[:6]:
+            session_key = session["session_key"]
+            laps_resp = await _get_with_retry(client, "/laps", params={"session_key": session_key})
+            if laps_resp is None or laps_resp.status_code != 200:
+                continue
             laps = laps_resp.json()
-            if not isinstance(laps, list):
-                return None
-        except Exception as e:
-            logger.warning("OpenF1 /laps fetch failed for session %s: %s", session_key, e)
-            return None
+            if not isinstance(laps, list) or not laps:
+                continue
 
-        lap = _pick_clean_lap(laps)
-        if not lap:
-            return None
+            lap = _pick_clean_lap(laps)
+            if not lap:
+                continue
 
-        start_dt = _parse_iso(lap["date_start"])
-        if start_dt is None:
-            return None
-        end_dt = start_dt + timedelta(seconds=float(lap["lap_duration"]) + 0.5)
-        driver_num = lap.get("driver_number")
-        if driver_num is None:
-            return None
+            start_dt = _parse_iso(lap["date_start"])
+            if start_dt is None:
+                continue
+            # Bracket [start_dt - 1s, start_dt + lap_duration + 1s] so build_profile_from_lap
+            # can linearly interpolate exact S/F endpoints without phase shift or overshoot.
+            fetch_start = start_dt - timedelta(seconds=1.0)
+            fetch_end = start_dt + timedelta(seconds=float(lap["lap_duration"]) + 1.0)
+            driver_num = lap.get("driver_number")
+            if driver_num is None:
+                continue
 
-        try:
-            # OpenF1 requires literal comparison operators (`date>=`, `date<=`)
-            # rather than URL-encoded `date%3E%3D=` emitted by httpx dict params.
-            start_str = start_dt.isoformat().replace("+00:00", "")
-            end_str = end_dt.isoformat().replace("+00:00", "")
+            start_str = fetch_start.isoformat().replace("+00:00", "")
+            end_str = fetch_end.isoformat().replace("+00:00", "")
             loc_url = (
                 f"/location?session_key={session_key}&driver_number={driver_num}"
                 f"&date>={start_str}&date<={end_str}"
             )
-            loc_resp = await client.get(loc_url)
-            if loc_resp.status_code != 200:
-                return None
+            loc_resp = await _get_with_retry(client, loc_url)
+            if loc_resp is None or loc_resp.status_code != 200:
+                continue
             loc_rows = loc_resp.json()
-            if not isinstance(loc_rows, list):
-                return None
-        except Exception as e:
-            logger.warning("OpenF1 /location fetch failed for session %s: %s", session_key, e)
-            return None
+            if not isinstance(loc_rows, list) or not loc_rows:
+                continue
 
-        return build_profile_from_lap(loc_rows, lap, circuit_name=circuit_name)
+            profile = build_profile_from_lap(
+                loc_rows,
+                lap,
+                circuit_name=circuit_name,
+                mini_counts=_infer_mini_counts(laps),
+            )
+            if profile is not None:
+                return profile
+
+        logger.warning("Failed to build OpenF1 profile for %s from %d candidate sessions", circuit_name, len(candidate_sessions))
+        return None
 
 
 async def get_or_fetch_circuit_profile(year: int, round_num: int) -> dict[str, Any] | None:
@@ -371,16 +486,22 @@ async def get_or_fetch_circuit_profile(year: int, round_num: int) -> dict[str, A
     if not info:
         return None
 
-    path = cache_path(info["slug"])
+    slug = info["slug"]
+    path = cache_path(slug)
     cached = await asyncio.to_thread(storage.get_json, path)
     if cached:
         return cached
 
-    lock = _fetch_locks.setdefault(info["slug"], asyncio.Lock())
+    if time.monotonic() < _failed_fetch_until.get(slug, 0.0):
+        return None
+
+    lock = _fetch_locks.setdefault(slug, asyncio.Lock())
     async with lock:
         cached = await asyncio.to_thread(storage.get_json, path)
         if cached:
             return cached
+        if time.monotonic() < _failed_fetch_until.get(slug, 0.0):
+            return None
 
         logger.info("Fetching historical circuit profile from OpenF1 for %s (%s/%s)", info["event_name"], year, round_num)
         profile = await fetch_circuit_profile_from_openf1(
@@ -390,6 +511,7 @@ async def get_or_fetch_circuit_profile(year: int, round_num: int) -> dict[str, A
             year=year,
         )
         if profile:
+            _failed_fetch_until.pop(slug, None)
             await asyncio.to_thread(storage.put_json, path, profile)
             logger.info(
                 "Cached OpenF1 circuit profile %s (%d points, ref_lap=%.1fs)",
@@ -397,4 +519,6 @@ async def get_or_fetch_circuit_profile(year: int, round_num: int) -> dict[str, A
                 len(profile["track_points"]),
                 profile["estimator_profile"]["ref_lap_time"],
             )
+        else:
+            _failed_fetch_until[slug] = time.monotonic() + _FAILURE_COOLDOWN_S
         return profile

@@ -44,6 +44,8 @@ class LiveSession:
         self._year: int | None = None  # picks the team radio caption vocabulary
         self._history: deque[dict] = deque(maxlen=_HISTORY_S)
         self._history_task: asyncio.Task | None = None
+        self._cached_frame: dict | None = None
+        self._cached_frame_mono: float = 0.0
 
     async def start(
         self,
@@ -232,10 +234,21 @@ class LiveSession:
         return list(self._history)
 
     def get_frame(self) -> dict | None:
-        """Get the current frame from the state manager."""
+        """Get the current frame from the state manager.
+
+        Caches the computed frame for ~0.4 s so ``_record_history`` and
+        multiple concurrent WebSocket clients read the same 2 Hz snapshot
+        without mutating the estimator out-of-phase.
+        """
         if self._state_manager is None:
             return None
-        return self._state_manager.get_frame()
+        now = time.monotonic()
+        if self._cached_frame is not None and (now - self._cached_frame_mono) < 0.4:
+            return self._cached_frame
+        frame = self._state_manager.get_frame()
+        self._cached_frame = frame
+        self._cached_frame_mono = now
+        return frame
 
     def skip_forward(self, seconds: float):
         """Skip forward in the replayer, processing all skipped messages instantly."""
@@ -313,13 +326,29 @@ def _find_track_data(year: int, round_num: int, session_type: str) -> dict | Non
             logger.info(f"Track data fallback: using {year}/{round_num}/{alt_type} for {session_type}")
             return data
 
-    # 3. Previous years, same round number (track outlines rarely change)
-    for prev_year in range(year - 1, year - 4, -1):
-        for alt_type in ("R", "Q"):
-            data = get_json(f"sessions/{prev_year}/{round_num}/{alt_type}/track.json")
-            if data:
-                logger.info(f"Track data fallback: using {prev_year}/{round_num}/{alt_type} for {year}/{round_num}/{session_type}")
-                return data
+    # 3. Previous years, matching by *circuit slug* (never raw round_num, since
+    # F1 calendar round numbers shift every season — e.g. 8/24 shifted in 2026).
+    from services import openf1_track
+
+    target_info = openf1_track.get_circuit_info(year, round_num)
+    if target_info:
+        target_slug = target_info["slug"]
+        for prev_year in range(year - 1, year - 4, -1):
+            for ev in openf1_track._load_schedule_events(prev_year):
+                prev_round = ev.get("round_number")
+                if not prev_round:
+                    continue
+                prev_loc = str(ev.get("location") or ev.get("event_name") or "").strip()
+                if openf1_track._slugify(prev_loc) != target_slug:
+                    continue
+                for alt_type in ("R", "Q"):
+                    data = get_json(f"sessions/{prev_year}/{prev_round}/{alt_type}/track.json")
+                    if data:
+                        logger.info(
+                            f"Track data fallback: using {prev_year}/{prev_round}/{alt_type} "
+                            f"({target_slug}) for {year}/{round_num}/{session_type}"
+                        )
+                        return data
 
     return None
 
@@ -345,7 +374,7 @@ async def _get_or_create_session(
 
     source: "auto" (test data if available, else SignalR), "test", or "signalr"
     """
-    key = f"{year}_{round_num}_{session_type}"
+    key = f"{year}_{round_num}_{session_type}{':nopos' if strip_positions else ''}"
 
     if key not in _live_sessions:
         data_dir = _get_test_data_dir(year, round_num, session_type)
@@ -535,7 +564,7 @@ async def live_websocket(
             if session.client_count == 0:
                 await asyncio.sleep(2)
                 if session.client_count == 0:
-                    key = f"{year}_{round_num}_{type}"
+                    key = f"{year}_{round_num}_{type}{':nopos' if strip_positions else ''}"
                     if key in _live_sessions:
                         await session.stop()
                         del _live_sessions[key]

@@ -251,13 +251,17 @@ def aggregate_evaluations(evals: list[dict[str, Any]]) -> dict[str, Any]:
 
     med_pcts = [e["overall"]["median_pct"] for e in valid]
     p95_pcts = [e["overall"]["p95_pct"] for e in valid]
+    p99_pcts = [e["overall"]["p99_pct"] for e in valid]
     med_ms = [e["overall"]["median_m"] for e in valid]
     p95_ms = [e["overall"]["p95_m"] for e in valid]
     biases = [e["overall"]["signed_bias_median_pct"] for e in valid]
     covs = [e["coverage"]["coverage_pct"] for e in valid]
     stales = [e["coverage"]["stale_pct"] for e in valid]
+    false_ots = [e["coverage"]["false_on_track_pct"] for e in valid]
     jumps_25 = [e["smoothness"]["jump_2_5pct_rate"] for e in valid]
     jumps_50 = [e["smoothness"]["jump_5pct_rate"] for e in valid]
+    bwds = [e["smoothness"]["backward_step_rate"] for e in valid]
+    worst_p95_ev = max(valid, key=lambda e: e["overall"]["p95_pct"])
     order_accs = [
         e["ordering"]["ordering_accuracy_pct"]
         for e in valid
@@ -302,13 +306,18 @@ def aggregate_evaluations(evals: list[dict[str, Any]]) -> dict[str, Any]:
         "macro_median_pct": round(float(np.median(med_pcts)), 3),
         "macro_mean_of_medians_pct": round(float(np.mean(med_pcts)), 3),
         "macro_p95_pct": round(float(np.median(p95_pcts)), 3),
+        "macro_p99_pct": round(float(np.median(p99_pcts)), 3),
+        "worst_p95_pct": round(float(worst_p95_ev["overall"]["p95_pct"]), 3),
+        "worst_p95_track": worst_p95_ev["slug"],
         "macro_median_m": round(float(np.median(med_ms)), 1),
         "macro_p95_m": round(float(np.median(p95_ms)), 1),
         "macro_signed_bias_pct": round(float(np.median(biases)), 3),
         "macro_coverage_pct": round(float(np.mean(covs)), 2),
         "macro_stale_pct": round(float(np.mean(stales)), 2),
-        "macro_jump_2_5pct_rate": round(float(np.mean(jumps_25)), 3),
-        "macro_jump_5pct_rate": round(float(np.mean(jumps_50)), 3),
+        "macro_false_on_track_pct": round(float(np.mean(false_ots)), 2),
+        "macro_backward_step_rate": round(float(np.mean(bwds)), 4),
+        "macro_jump_2_5pct_rate": round(float(np.mean(jumps_25)), 4),
+        "macro_jump_5pct_rate": round(float(np.mean(jumps_50)), 4),
         "macro_ordering_accuracy_pct": round(float(np.mean(order_accs)), 2) if order_accs else None,
         "observed_diagnostics": {
             "pit_exit_dist_median": round(float(np.median(pit_dists)), 4) if pit_dists else None,

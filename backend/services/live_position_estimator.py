@@ -47,6 +47,16 @@ def _wrap_signed(delta: float) -> float:
     return (delta + 0.5) % 1.0 - 0.5
 
 
+def _fast_median(vals: deque[float]) -> float:
+    """Pure-Python median for small deques (avoids NumPy array allocation overhead)."""
+    s = sorted(vals)
+    n = len(s)
+    mid = n >> 1
+    if n & 1:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
+
+
 @dataclass
 class EstimatedPosition:
     x: float
@@ -59,15 +69,19 @@ class EstimatedPosition:
 class _EstDriver:
     tau: float = 0.0
     target_tau: float = 0.0
+    target_ts: float | None = None
     initialized: bool = False
     last_anchor_ts: float | None = None
+    last_real_anchor_ts: float | None = None
     last_anchor_tau: float | None = None
     live_pace_mult: float = 1.0
     lap_times: deque[float] = field(default_factory=lambda: deque(maxlen=4))
+    cached_lap_time: float | None = None
     sector_times: dict[int, float] = field(default_factory=dict)
     position: int | None = None
     gap_s: float | None = None
     interval_s: float | None = None
+    gap_ts: float | None = None
     in_pit: bool = False
     out_lap: bool = False
     retired: bool = False
@@ -114,18 +128,23 @@ class LivePositionEstimator:
         lut = profile.get("time_to_dist")
         if isinstance(lut, list) and len(lut) >= 10:
             arr = np.asarray(lut, dtype=np.float64)
-            arr = np.maximum.accumulate(np.clip(arr, 0.0, 1.0))
-            arr[0] = 0.0
-            arr[-1] = 1.0
-            self._time_to_dist: np.ndarray | None = arr
-            self._tau_grid: np.ndarray = np.linspace(0.0, 1.0, len(arr))
+            if np.all(np.isfinite(arr)):
+                arr = np.maximum.accumulate(np.clip(arr, 0.0, 1.0))
+                arr[0] = 0.0
+                arr[-1] = 1.0
+                self._time_to_dist: np.ndarray | None = arr
+                self._tau_grid: np.ndarray = np.linspace(0.0, 1.0, len(arr))
+            else:
+                self._time_to_dist = None
+                self._tau_grid = np.array([0.0, 1.0], dtype=np.float64)
         else:
             self._time_to_dist = None
             self._tau_grid = np.array([0.0, 1.0], dtype=np.float64)
 
         ref_lap = profile.get("ref_lap_time")
         self._ref_lap_time: float = (
-            float(ref_lap) if isinstance(ref_lap, (int, float)) and 40.0 <= ref_lap <= 180.0
+            float(ref_lap)
+            if isinstance(ref_lap, (int, float)) and math.isfinite(ref_lap) and 40.0 <= ref_lap <= 180.0
             else _DEFAULT_LAP_TIME_S
         )
 
@@ -133,6 +152,7 @@ class LivePositionEstimator:
         if (
             isinstance(sec_fracs, list)
             and len(sec_fracs) == 2
+            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in sec_fracs)
             and 0.1 < float(sec_fracs[0]) < float(sec_fracs[1]) < 0.95
         ):
             self._sector_time_fracs: tuple[float, float] = (float(sec_fracs[0]), float(sec_fracs[1]))
@@ -143,6 +163,7 @@ class LivePositionEstimator:
         if (
             isinstance(sec_dist, list)
             and len(sec_dist) == 2
+            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in sec_dist)
             and 0.1 < float(sec_dist[0]) < float(sec_dist[1]) < 0.95
         ):
             self._sector_dist_fracs: tuple[float, float] = (float(sec_dist[0]), float(sec_dist[1]))
@@ -155,16 +176,43 @@ class LivePositionEstimator:
             self._sector_dist_fracs = self._sector_time_fracs
 
         pit_exit = profile.get("pit_exit_dist")
-        pit_exit_d = float(pit_exit) if isinstance(pit_exit, (int, float)) else 0.03
+        pit_exit_d = (
+            float(pit_exit)
+            if isinstance(pit_exit, (int, float)) and math.isfinite(pit_exit) and 0.0 <= pit_exit <= 0.35
+            else 0.055
+        )
         self._pit_exit_tau: float = self._dist_to_tau(pit_exit_d)
 
-        # Adaptive session-wide pace, sector splits, and neutralization pace
+        # Precompute a uniform-tau (x, y, dist) LUT so _tau_to_xy() is O(1) pure Python
+        # with zero per-car NumPy dispatch overhead on Raspberry Pi.
+        lut_n = 512
+        self._lut_n: int = lut_n
+        tau_u = np.linspace(0.0, 1.0, lut_n + 1)
+        if self._time_to_dist is not None:
+            dist_u = np.clip(np.interp(tau_u, self._tau_grid, self._time_to_dist), 0.0, 1.0)
+        else:
+            dist_u = tau_u
+        if len(self._closed_xy) >= 2:
+            x_u = np.interp(dist_u, self._closed_frac, self._closed_xy[:, 0])
+            y_u = np.interp(dist_u, self._closed_frac, self._closed_xy[:, 1])
+            self._lut_x: list[float] = x_u.tolist()
+            self._lut_y: list[float] = y_u.tolist()
+            self._lut_d: list[float] = dist_u.tolist()
+        else:
+            self._lut_x = [0.0] * (lut_n + 1)
+            self._lut_y = [0.0] * (lut_n + 1)
+            self._lut_d = dist_u.tolist()
+
+        # Adaptive session-wide pace, sector splits, and neutralization pace (cached on write)
         self._session_lap_times: deque[float] = deque(maxlen=40)
+        self._cached_session_lap_time: float | None = None
         self._session_sector_splits: deque[tuple[float, float]] = deque(maxlen=40)
         self._neutralization_pace_samples: deque[float] = deque(maxlen=25)
+        self._cached_neutralization_pace: float | None = None
 
         self._status: str = "green"
         self._red_since_ts: float | None = None
+        self._red_ended_ts: float | None = None
         self._drivers: dict[str, _EstDriver] = {}
         self._last_estimate_ts: float | None = None
 
@@ -183,15 +231,15 @@ class LivePositionEstimator:
         return drv
 
     def _driver_lap_time(self, drv: _EstDriver) -> float:
-        if drv.lap_times:
-            return float(np.median(drv.lap_times))
-        if self._session_lap_times:
-            return float(np.median(self._session_lap_times))
+        if drv.cached_lap_time is not None:
+            return drv.cached_lap_time
+        if self._cached_session_lap_time is not None:
+            return self._cached_session_lap_time
         return self._ref_lap_time
 
     def _effective_status_pace(self) -> float:
-        if self._status in ("sc", "vsc") and len(self._neutralization_pace_samples) >= 5:
-            return float(np.median(self._neutralization_pace_samples))
+        if self._status in ("sc", "vsc") and self._cached_neutralization_pace is not None:
+            return self._cached_neutralization_pace
         return _STATUS_PACE.get(self._status, 1.0)
 
     def _driver_pace_mult(self, drv: _EstDriver, now_ts: float, status_pace: float, stale: bool) -> float:
@@ -240,6 +288,8 @@ class LivePositionEstimator:
         elif self._status in ("sc", "vsc"):
             clamped = max(1.15, min(1.95, obs_mult))
             self._neutralization_pace_samples.append(clamped)
+            if len(self._neutralization_pace_samples) >= 5:
+                self._cached_neutralization_pace = _fast_median(self._neutralization_pace_samples)
 
     def _set_anchor(
         self,
@@ -254,8 +304,10 @@ class LivePositionEstimator:
         anchor_tau = _wrap_unit(anchor_tau)
         drv.on_track = True
         drv.last_anchor_ts = ts
+        drv.last_real_anchor_ts = ts
         drv.last_anchor_tau = raw_tau
         drv.target_tau = anchor_tau
+        drv.target_ts = ts
         if not drv.initialized:
             drv.tau = anchor_tau
             drv.initialized = True
@@ -269,6 +321,9 @@ class LivePositionEstimator:
             return
         if status != self._status:
             self._neutralization_pace_samples.clear()
+            self._cached_neutralization_pace = None
+            if self._status == "red" and status != "red":
+                self._red_ended_ts = ts
             self._red_since_ts = ts if status == "red" else None
         self._status = status
 
@@ -284,9 +339,16 @@ class LivePositionEstimator:
         if lap_time_s is not None and 40.0 <= lap_time_s <= 180.0:
             if self._status == "green":
                 drv.lap_times.append(lap_time_s)
+                drv.cached_lap_time = _fast_median(drv.lap_times)
                 self._session_lap_times.append(lap_time_s)
+                self._cached_session_lap_time = _fast_median(self._session_lap_times)
         drv.out_lap = False
-        drv.live_pace_mult = 1.0
+        if self._is_race:
+            drv.live_pace_mult = 1.0
+        else:
+            # In Qualifying/SQ, gently relax pace toward 1.0 instead of hard-resetting
+            # (drivers often transition directly into a slow cool-down in-lap).
+            drv.live_pace_mult = 0.5 * drv.live_pace_mult + 0.5
         self._set_anchor(drv, 0.0, ts)
 
     def on_sector_completed(
@@ -333,10 +395,15 @@ class LivePositionEstimator:
         mini_counts: list[int],
         ts: float,
     ) -> None:
-        if not 0 <= sector_idx <= 2:
+        if not 0 <= sector_idx <= 2 or len(mini_counts) <= sector_idx:
             return
         drv = self._get(rn)
         if drv.in_pit or drv.retired or drv.knocked_out:
+            return
+
+        # Ignore unseeded sectors (count < 3) during early Lap 1 before full segment
+        # counts are known — otherwise seg 0 maps to 1/1 = end of sector!
+        if mini_counts[sector_idx] < 3:
             return
 
         count = max(mini_counts[sector_idx], seg_idx + 1, 1)
@@ -397,6 +464,7 @@ class LivePositionEstimator:
             drv.on_track = False
             drv.initialized = False
             drv.last_anchor_tau = None
+            drv.target_ts = None
             drv.live_pace_mult = 1.0
             return
 
@@ -411,30 +479,33 @@ class LivePositionEstimator:
         position: int | None,
         gap_s: float | None,
         interval_s: float | None = None,
+        ts: float | None = None,
     ) -> None:
         drv = self._get(rn)
         drv.position = position
         drv.gap_s = gap_s
         if interval_s is not None or gap_s is not None:
             drv.interval_s = interval_s
+        if ts is not None:
+            drv.gap_ts = ts
 
     # ------------------------------------------------------------------
     # Projection & per-frame estimation
     # ------------------------------------------------------------------
 
     def _tau_to_xy(self, tau: float) -> tuple[float, float, float]:
-        tau = _wrap_unit(tau)
-        if self._time_to_dist is not None:
-            dist = float(np.interp(tau, self._tau_grid, self._time_to_dist))
-        else:
-            dist = tau
-        dist = float(np.clip(dist, 0.0, 1.0))
-
-        if len(self._closed_xy) < 2:
-            return 0.0, 0.0, dist
-
-        x = float(np.interp(dist, self._closed_frac, self._closed_xy[:, 0]))
-        y = float(np.interp(dist, self._closed_frac, self._closed_xy[:, 1]))
+        tau = tau % 1.0
+        pos = tau * self._lut_n
+        idx = int(pos)
+        if idx >= self._lut_n:
+            return self._lut_x[self._lut_n], self._lut_y[self._lut_n], self._lut_d[self._lut_n]
+        frac = pos - idx
+        lx = self._lut_x
+        ly = self._lut_y
+        ld = self._lut_d
+        x = lx[idx] + (lx[idx + 1] - lx[idx]) * frac
+        y = ly[idx] + (ly[idx + 1] - ly[idx]) * frac
+        dist = ld[idx] + (ld[idx + 1] - ld[idx]) * frac
         return x, y, dist
 
     def estimate(self, now_ts: float) -> dict[str, EstimatedPosition]:
@@ -447,11 +518,22 @@ class LivePositionEstimator:
 
         status_pace = self._effective_status_pace()
 
-        # 1. Advance target_tau for all active cars
+        # 1. Advance target_tau for all active cars using each driver's own target_ts
+        # so anchors arriving mid-tick are never double-advanced by the full tick dt.
         for drv in self._drivers.values():
             if not drv.on_track or not drv.initialized or drv.in_pit or drv.retired or drv.knocked_out:
                 continue
-            if dt <= 0.0 or self._is_driver_frozen(drv, now_ts):
+            if self._is_driver_frozen(drv, now_ts):
+                drv.target_ts = now_ts
+                continue
+
+            dt_target = (
+                max(0.0, min(now_ts - drv.target_ts, 5.0))
+                if drv.target_ts is not None
+                else dt
+            )
+            drv.target_ts = now_ts
+            if dt_target <= 0.0:
                 continue
 
             age = (now_ts - drv.last_anchor_ts) if drv.last_anchor_ts is not None else 0.0
@@ -459,7 +541,7 @@ class LivePositionEstimator:
             lap_t = self._driver_lap_time(drv)
             pace = self._driver_pace_mult(drv, now_ts, status_pace, stale)
 
-            step = dt / (lap_t * pace)
+            step = dt_target / (lap_t * pace)
             drv.target_tau = _wrap_unit(drv.target_tau + step)
 
         # 2. Race gap/interval fusion relative to P1 (and car ahead for lapped cars)
@@ -482,6 +564,10 @@ class LivePositionEstimator:
 
             for drv in self._drivers.values():
                 if drv is leader or drv.in_pit or drv.retired or drv.knocked_out:
+                    continue
+                # Decay / skip stale gap updates (> 25 s old) when timestamped
+                gap_age = (now_ts - drv.gap_ts) if drv.gap_ts is not None else 0.0
+                if gap_age > 25.0:
                     continue
 
                 gap_tau: float | None = None
@@ -506,14 +592,34 @@ class LivePositionEstimator:
                     drv.on_track = True
                     drv.tau = gap_tau
                     drv.target_tau = gap_tau
+                    drv.target_ts = now_ts
                     drv.initialized = True
                     drv.last_anchor_ts = now_ts
-                else:
-                    anchor_age = (now_ts - drv.last_anchor_ts) if drv.last_anchor_ts is not None else 999.0
+                elif dt > 0.0:
+                    anchor_age = (now_ts - drv.last_real_anchor_ts) if drv.last_real_anchor_ts is not None else 999.0
                     err = _wrap_signed(gap_tau - drv.target_tau)
                     if anchor_age > 1.0 and abs(err) < 0.15:
-                        blend = min(0.35, dt * 0.5) if dt > 0.0 else 0.15
+                        freshness = max(0.25, 1.0 - gap_age / 12.0) if drv.gap_ts is not None else 1.0
+                        blend = min(0.35, dt * 0.5) * freshness
                         drv.target_tau = _wrap_unit(drv.target_tau + err * blend)
+
+            # 2b. Soft monotonic race-order barrier (Priority #2: Close-Pack Ordering)
+            # Keep same-lap adjacent cars within ±2% lap cleanly ordered behind the car ahead.
+            if self._status in ("green", "yellow") and dt > 0.0:
+                sorted_pos = sorted(active_by_pos.keys())
+                for pos_p in sorted_pos:
+                    ahead = active_by_pos.get(pos_p)
+                    behind = active_by_pos.get(pos_p + 1)
+                    if ahead is None or behind is None:
+                        continue
+                    if behind.gap_s is None or behind.interval_s is None or behind.interval_s <= 0.0:
+                        continue
+                    # Only enforce when both cars are genuinely in a close battle (<= 2.5% lap apart)
+                    rel = _wrap_signed(ahead.target_tau - behind.target_tau)
+                    if -0.025 <= rel < 0.0005:
+                        lap_t = self._driver_lap_time(ahead) * status_pace
+                        desired_sep = min(0.02, max(0.0008, behind.interval_s / lap_t))
+                        behind.target_tau = _wrap_unit(ahead.target_tau - desired_sep)
 
         # 3. Smoothly converge displayed tau -> target_tau and project to (x, y)
         alpha = (1.0 - math.exp(-dt / _CONVERGENCE_TAU_S)) if dt > 0.0 else 0.0
@@ -535,13 +641,24 @@ class LivePositionEstimator:
                 drv.tau = _wrap_unit(drv.tau + base_step)
 
                 err = _wrap_signed(drv.target_tau - drv.tau)
-                if abs(err) > 0.25:
+                resync_allowed = (
+                    err > 0.25
+                    or (
+                        abs(err) > 0.25
+                        and (
+                            stale
+                            or self._status == "red"
+                            or (self._red_ended_ts is not None and (now_ts - self._red_ended_ts) <= 30.0)
+                        )
+                    )
+                )
+                if resync_allowed:
                     drv.tau = drv.target_tau
                 else:
-                    # Allow slowing forward progress up to 85% of base_step when
-                    # overshooting (converges faster without ever reversing).
-                    min_corr = -max(0.004, base_step * 0.85)
-                    corr = max(min_corr, min(0.05, err * alpha))
+                    # Strictly non-reversing overshoot convergence: net_step >= 0.15 * base_step > 0
+                    min_corr = -base_step * 0.85
+                    max_corr = min(0.025, max(0.008, base_step * 3.0))
+                    corr = max(min_corr, min(max_corr, err * alpha))
                     drv.tau = _wrap_unit(drv.tau + corr)
 
             x, y, dist = self._tau_to_xy(drv.tau)

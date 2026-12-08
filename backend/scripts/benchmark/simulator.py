@@ -58,7 +58,7 @@ class SimulationResult:
     event_name: str
     year: int
     session_code: str
-    mode: str  # "with_minisectors" | "no_minisectors" | "jsonstream"
+    mode: str  # "real_openf1" | "jsonstream"
     latency_s: float
     track_length_m: float
     mini_counts: list[int]
@@ -134,24 +134,74 @@ def project_xy_to_track(
     ny: np.ndarray,
     outline_xy: np.ndarray,
     outline_frac: np.ndarray,
+    ts: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Project normalized (nx, ny) onto the track outline.
+    """Continuously project normalized (nx, ny) onto closed track polyline segments.
+
+    When ``ts`` is supplied, applies a lightweight temporal-continuity guard so
+    crossover bridges (e.g. Suzuka's figure-8) and tight adjacent hairpins never
+    snap ground-truth distance to the wrong leg of the circuit.
 
     Returns ``(dist_frac, perp_dist)`` in normalized units.
     """
     pts = np.column_stack([nx, ny])
     n = len(pts)
+    if n == 0 or len(outline_xy) < 2:
+        return np.zeros(n, dtype=np.float64), np.zeros(n, dtype=np.float64)
+
+    seg_a = outline_xy[:-1]  # (M, 2)
+    seg_b = outline_xy[1:]   # (M, 2)
+    ab = seg_b - seg_a       # (M, 2)
+    ab_len2 = np.maximum((ab * ab).sum(axis=1), 1e-18)  # (M,)
+    frac_a = outline_frac[:-1]
+    frac_span = outline_frac[1:] - frac_a
+    m = len(seg_a)
+
     out_frac = np.empty(n, dtype=np.float64)
     out_dist = np.empty(n, dtype=np.float64)
-    # Exclude duplicate closing vertex for nearest-point lookup
-    base_xy = outline_xy[:-1]
-    base_frac = outline_frac[:-1]
-    for i in range(0, n, 1500):
-        chunk = pts[i:i + 1500]
-        d2 = ((chunk[:, None, :] - base_xy[None, :, :]) ** 2).sum(axis=2)
+    win_idx = np.empty(n, dtype=np.int32)
+
+    chunk_size = 750
+    for i in range(0, n, chunk_size):
+        chunk = pts[i:i + chunk_size]  # (C, 2)
+        pa = chunk[:, None, :] - seg_a[None, :, :]  # (C, M, 2)
+        u = np.clip((pa * ab[None, :, :]).sum(axis=2) / ab_len2[None, :], 0.0, 1.0)
+        dx = pa[:, :, 0] - u * ab[None, :, 0]
+        dy = pa[:, :, 1] - u * ab[None, :, 1]
+        d2 = dx * dx + dy * dy
         idx = d2.argmin(axis=1)
-        out_frac[i:i + 1500] = base_frac[idx]
-        out_dist[i:i + 1500] = np.sqrt(d2[np.arange(len(chunk)), idx])
+        rows = np.arange(len(chunk))
+        best_u = u[rows, idx]
+        out_frac[i:i + chunk_size] = (frac_a[idx] + best_u * frac_span[idx]) % 1.0
+        out_dist[i:i + chunk_size] = np.sqrt(d2[rows, idx])
+        win_idx[i:i + chunk_size] = idx
+
+    # Temporal continuity pass: only activates on suspicious jumps (>6% lap in <=2.5s)
+    if ts is not None and n >= 2 and m >= 20:
+        local_half = min(25, m // 6)
+        for i in range(1, n):
+            dt = float(ts[i] - ts[i - 1])
+            if not (0.0 < dt <= 2.5):
+                continue
+            jump = abs(_wrap_signed(float(out_frac[i] - out_frac[i - 1])))
+            if jump <= 0.06:
+                continue
+            prev_seg = int(win_idx[i - 1])
+            cand = (prev_seg + np.arange(-local_half, local_half + 1)) % m
+            p = pts[i]
+            pa = p[None, :] - seg_a[cand]
+            u = np.clip((pa * ab[cand]).sum(axis=1) / ab_len2[cand], 0.0, 1.0)
+            proj = seg_a[cand] + u[:, None] * ab[cand]
+            d2 = ((p[None, :] - proj) ** 2).sum(axis=1)
+            loc_best = int(d2.argmin())
+            loc_perp = math.sqrt(float(d2[loc_best]))
+            # Prefer local leg if the car is plausibly on/near the track leg
+            if loc_perp <= max(0.035, 3.5 * float(out_dist[i])):
+                seg_id = int(cand[loc_best])
+                win_idx[i] = seg_id
+                out_frac[i] = float((frac_a[seg_id] + u[loc_best] * frac_span[seg_id]) % 1.0)
+                out_dist[i] = loc_perp
+
     return out_frac, out_dist
 
 
@@ -244,67 +294,81 @@ def _extract_driver_trajectories(
         ts, nx, ny = ts[keep], nx[keep], ny[keep]
         if len(ts) < 10:
             continue
-        d_frac, perp = project_xy_to_track(nx, ny, closed_xy, closed_frac)
-        trajs[rn] = {"ts": ts, "x": nx, "y": ny, "d": d_frac, "perp": perp}
+        d_frac, perp = project_xy_to_track(nx, ny, closed_xy, closed_frac, ts=ts)
+        # Instantaneous GPS speed in m/s (OpenF1 raw units are decimeters -> * 0.1)
+        dt_arr = np.diff(ts)
+        step_m = np.hypot(np.diff(nx), np.diff(ny)) * scale * 0.1
+        spd = np.zeros(len(ts), dtype=np.float64)
+        valid_dt = (dt_arr > 1e-3) & (dt_arr <= 3.0)
+        spd[1:] = np.where(valid_dt, step_m / np.maximum(dt_arr, 1e-3), 0.0)
+        if len(spd) > 1:
+            spd[0] = spd[1]
+        trajs[rn] = {"ts": ts, "x": nx, "y": ny, "d": d_frac, "perp": perp, "speed_mps": spd}
     return trajs
 
 
-def _find_minisector_crossings(
-    trajs: dict[str, dict[str, np.ndarray]],
-    mini_counts: list[int],
-    sector_dist_fracs: tuple[float, float],
-    pit_intervals_by_drv: dict[str, list[tuple[float, float]]],
-    latency_s: float,
-) -> list[tuple[float, str, tuple[Any, ...]]]:
-    """Generate simulated physical timing-loop crossings (free SignalR mini-sector events).
+def _compute_gt_in_pit_mask(
+    eval_ts_arr: np.ndarray,
+    tr: dict[str, np.ndarray],
+    pit_intervals: list[tuple[float, float]],
+    is_race: bool,
+    status_at_fn: Any,
+) -> np.ndarray:
+    """Independently classify ground-truth pit/garage/pit-queue occupancy from GPS
+    motion + pit-stop windows (never tautologically copying estimator pit flags).
 
-    Physical F1 timing loops are spaced roughly uniformly by distance (~200 m)
-    within each sector. The estimator receives *only* (sector_idx, seg_idx,
-    mini_counts, ts) — never GPS coordinates.
+    - In Qualifying / Sprint Qualifying: stationary or pit-queue stretches
+      (< 8 m/s for >= 4 s) and between-run garage gaps are marked in-pit.
+    - In Race / Sprint: GPS-verified pit-lane passages (sustained < 24.5 m/s
+      overlapping a real /pit window) and stationary retired stretches (>= 8 s)
+      under non-red conditions are marked in-pit.
     """
-    s1_d, s2_d = sector_dist_fracs
-    bounds = [(0.0, s1_d), (s1_d, s2_d), (s2_d, 1.0)]
-    # Build ordered list of (loop_d, s_idx, g_idx) excluding the S/F line (last seg of S3)
-    loops: list[tuple[float, int, int]] = []
-    for s_idx, (a, b) in enumerate(bounds):
-        cnt = max(mini_counts[s_idx], 1)
-        for g_idx in range(cnt):
-            loop_d = a + (g_idx + 1) / float(cnt) * (b - a)
-            if loop_d >= 0.995:
-                loop_d = 0.995
-            loops.append((loop_d, s_idx, g_idx))
+    n = len(eval_ts_arr)
+    mask = np.zeros(n, dtype=bool)
+    if n == 0:
+        return mask
 
-    events: list[tuple[float, str, tuple[Any, ...]]] = []
-    for rn, tr in trajs.items():
-        ts = tr["ts"]
-        ds = tr["d"]
-        pits = pit_intervals_by_drv.get(rn, [])
-        if len(ts) < 2:
+    ts_s = tr["ts"]
+    spd_s = tr["speed_mps"]
+    eval_spd = np.interp(eval_ts_arr, ts_s, spd_s)
+
+    # Mark any sustained stationary/crawling stretch (garage, pit box, pit-exit queue)
+    slow_thresh = 8.0 if not is_race else 4.0
+    min_run_s = 4.0 if not is_race else 8.0
+    run_start: int | None = None
+    for i in range(n):
+        if eval_spd[i] < slow_thresh and status_at_fn(float(eval_ts_arr[i])) != "red":
+            if run_start is None:
+                run_start = i
+        else:
+            if run_start is not None:
+                if eval_ts_arr[i - 1] - eval_ts_arr[run_start] >= min_run_s:
+                    mask[run_start:i] = True
+                run_start = None
+    if run_start is not None and eval_ts_arr[n - 1] - eval_ts_arr[run_start] >= min_run_s:
+        mask[run_start:n] = True
+
+    # For pit-stop intervals, verify against GPS pit-limiter speed (< 24.5 m/s ~ 88 km/h)
+    # around each /pit window so ground truth reflects actual physical pit-lane occupancy.
+    for p0, p1 in pit_intervals:
+        if p1 > 1e15:
+            # Retired / knocked-out tail after final lap
+            mask |= (eval_ts_arr >= p0)
             continue
+        if not is_race:
+            # Between-run garage intervals in Qualifying/SQ
+            mask |= (eval_ts_arr >= p0) & (eval_ts_arr <= p1)
+            continue
+        # Race/Sprint pit stop: find contiguous pit-limiter speed (< 24.5 m/s) inside [p0 - 8, p1 + 8]
+        win = (eval_ts_arr >= p0 - 8.0) & (eval_ts_arr <= p1 + 8.0)
+        pit_slow = win & (eval_spd < 24.5)
+        if np.any(pit_slow):
+            idxs = np.where(pit_slow)[0]
+            mask[idxs[0]:idxs[-1] + 1] = True
+        else:
+            mask |= (eval_ts_arr >= p0) & (eval_ts_arr <= p1)
 
-        # Detect forward crossings of each loop_d
-        for i in range(1, len(ts)):
-            dt = ts[i] - ts[i - 1]
-            if dt <= 0.0 or dt > 3.0:
-                continue
-            d0, d1 = float(ds[i - 1]), float(ds[i])
-            step = _wrap_signed(d1 - d0)
-            if step <= 1e-4 or step > 0.08:
-                # Stationary, reversed, or GPS jump
-                continue
-
-            t_mid = 0.5 * (ts[i - 1] + ts[i])
-            if any(p0 <= t_mid <= p1 for p0, p1 in pits):
-                continue
-
-            for loop_d, s_idx, g_idx in loops:
-                # Check if loop_d lies strictly in (d0, d0 + step] modulo 1
-                rel = (loop_d - d0) % 1.0
-                if 0.0 < rel <= step:
-                    frac = rel / step
-                    t_cross = ts[i - 1] + frac * dt + latency_s
-                    events.append((t_cross, "mini_sector", (rn, s_idx, g_idx, mini_counts)))
-    return events
+    return mask
 
 
 def _build_pit_and_lap_context(
@@ -361,6 +425,10 @@ def _build_pit_and_lap_context(
             )
             if t_end is None or t_end <= t_start:
                 continue
+            # In Qualifying/SQ, an incomplete in-lap (dur_f is None) must NOT be stretched
+            # across a multi-minute garage stay until the next run's out-lap date_start.
+            if not is_race and dur_f is None:
+                t_end = min(t_end, t_start + 135.0)
 
             lap_num = int(lap.get("lap_number") or (idx + 1))
             is_out = bool(lap.get("is_pit_out_lap"))
@@ -412,14 +480,20 @@ def _build_pit_and_lap_context(
                 p_dur_f = float(p_dur) if isinstance(p_dur, (int, float)) and 10.0 <= p_dur <= 120.0 else 22.0
                 p_lap = int(p.get("lap_number") or 0)
 
-                # Align pit_in / pit_out with out-lap start if available
+                # OpenF1 /v1/pit `date` is pit-exit on most circuits (occurs ~20-25s after
+                # out_lap["start"]) and pit-entry on circuits where S/F sits at pit entry
+                # (e.g. Monaco, where `date` is ~0.5s after out_lap["start"]).
                 out_lap = next((lw for lw in lws if lw["lap_number"] == p_lap + 1 and lw["is_out_lap"]), None)
                 if out_lap is not None:
-                    pit_in_ts = min(p_ts, out_lap["start"] - 2.0)
-                    pit_out_ts = max(out_lap["start"] + 3.0, pit_in_ts + p_dur_f)
+                    if p_ts >= out_lap["start"] + 0.5 * p_dur_f:
+                        pit_out_ts = p_ts
+                        pit_in_ts = p_ts - p_dur_f
+                    else:
+                        pit_in_ts = p_ts
+                        pit_out_ts = p_ts + p_dur_f
                 else:
-                    pit_in_ts = p_ts
-                    pit_out_ts = p_ts + p_dur_f
+                    pit_out_ts = p_ts
+                    pit_in_ts = p_ts - p_dur_f
 
                 pit_intervals[rn].append((pit_in_ts, pit_out_ts))
                 events.append((pit_in_ts, "pit", (rn, True, False, False, False)))
@@ -470,13 +544,22 @@ def _build_pit_and_lap_context(
 
 def simulate_openf1_session(
     session_dir: Path,
-    mode: str = "with_minisectors",
-    latency_s: float = 0.5,
+    mode: str = "real_openf1",
+    latency_s: float = 0.0,
     tick_s: float = 0.5,
 ) -> SimulationResult:
-    """Run the free-tier LivePositionEstimator on a cached OpenF1 session and
+    """Run the free-tier LivePositionEstimator on a cached OpenF1 session using
+    strictly real-world timing events (zero synthetic GPS-derived events) and
     collect aligned 2 Hz samples against historical GPS ground truth.
     """
+    if mode == "with_minisectors":
+        raise ValueError(
+            "Synthetic mini-sector generation has been removed: OpenF1 benchmarks must use "
+            "strictly real-world inputs ('real_openf1'). Use simulate_jsonstream_dir() for "
+            "real SignalR mini-sector evaluation."
+        )
+    if mode == "no_minisectors":
+        mode = "real_openf1"
     meta = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
     profile = json.loads((session_dir / "profile.json").read_text(encoding="utf-8"))
     laps = json.loads((session_dir / "laps.json").read_text(encoding="utf-8"))
@@ -565,18 +648,6 @@ def simulate_openf1_session(
             )
         )
 
-    # Optional mini-sector loop crossings
-    if mode == "with_minisectors":
-        events.extend(
-            _find_minisector_crossings(
-                trajs=trajs,
-                mini_counts=mini_counts,
-                sector_dist_fracs=sector_dist_fracs,
-                pit_intervals_by_drv=pit_intervals,
-                latency_s=latency_s,
-            )
-        )
-
     events.sort(key=lambda e: e[0])
 
     # Determine evaluation ticks (2 Hz) across all windows
@@ -592,6 +663,15 @@ def simulate_openf1_session(
         for t in t_arr:
             eval_ticks.append((float(t), win["name"]))
     eval_ticks.sort(key=lambda x: x[0])
+
+    def _status_at(t: float) -> str:
+        st = "green"
+        for ts_s, s_val in status_timeline:
+            if ts_s <= t:
+                st = s_val
+            else:
+                break
+        return st
 
     # Pre-interpolate ground truth onto evaluation ticks per driver
     eval_ts_arr = np.array([t for t, _ in eval_ticks], dtype=np.float64)
@@ -613,21 +693,15 @@ def simulate_openf1_session(
             "x": np.interp(eval_ts_arr, ts_s, tr["x"]),
             "y": np.interp(eval_ts_arr, ts_s, tr["y"]),
             "d": interpolate_circular_d(eval_ts_arr, ts_s, tr["d"]),
+            "in_pit": _compute_gt_in_pit_mask(
+                eval_ts_arr, tr, pit_intervals.get(rn, []), is_race=is_race, status_at_fn=_status_at
+            ),
         }
 
     # Diagnostic: actual race median green lap time & pit exit true distances
     green_lap_durs: list[float] = []
     sc_lap_durs: list[float] = []
     vsc_lap_durs: list[float] = []
-
-    def _status_at(t: float) -> str:
-        st = "green"
-        for ts_s, s_val in status_timeline:
-            if ts_s <= t:
-                st = s_val
-            else:
-                break
-        return st
 
     for rn, lws in lap_windows.items():
         for lw in lws:
@@ -649,11 +723,18 @@ def simulate_openf1_session(
     pit_exit_true_dists: list[float] = []
     for rn, pits in pit_intervals.items():
         tr = trajs.get(rn)
-        if tr is None:
+        if tr is None or len(tr["ts"]) == 0:
             continue
+        ts_s = tr["ts"]
         for _, p_out in pits:
-            if tr["ts"][0] <= p_out <= tr["ts"][-1]:
-                d_out = float(interpolate_circular_d(np.array([p_out]), tr["ts"], tr["d"])[0])
+            if p_out > 1e15 or not (ts_s[0] <= p_out <= ts_s[-1]):
+                continue
+            # Guard against interpolating across multi-minute gaps between location windows!
+            idx = int(np.searchsorted(ts_s, p_out))
+            idx_l = max(0, min(idx - 1, len(ts_s) - 1))
+            idx_r = max(0, min(idx, len(ts_s) - 1))
+            if min(abs(p_out - ts_s[idx_l]), abs(ts_s[idx_r] - p_out)) <= 2.5:
+                d_out = float(interpolate_circular_d(np.array([p_out]), ts_s, tr["d"])[0])
                 pit_exit_true_dists.append(d_out)
 
     # 3. Run LivePositionEstimator chronologically from session start through all eval ticks
@@ -696,7 +777,7 @@ def simulate_openf1_session(
             if pos_v is not None:
                 cur_pos[rn] = pos_v
             cur_lapped[rn] = bool(is_lapped_flag)
-            estimator.on_gap_update(rn, pos_v, gap_s, interval_s=int_s)
+            estimator.on_gap_update(rn, pos_v, gap_s, interval_s=int_s, ts=ts_e)
         elif kind == "mini_sector":
             rn, s_idx, g_idx, mc = payload
             estimator.on_mini_sector(rn, s_idx, g_idx, mc, ts_e)
@@ -733,7 +814,7 @@ def simulate_openf1_session(
             if not lap_windows.get(rn):
                 continue
 
-            true_in_pit = any(p0 <= t_eval <= p1 for p0, p1 in pit_intervals.get(rn, []))
+            true_in_pit = bool(gt["in_pit"][tick_idx])
 
             # Determine lap phase & lap number
             lap_phase = "in_pit" if true_in_pit else "normal"
@@ -869,7 +950,7 @@ def simulate_jsonstream_dir(
     init_msgs = [m for m in msgs if m.timestamp < 0.0]
     for m in init_msgs:
         gt_sm.process_message(m.topic, m.data, m.timestamp)
-        if m.topic not in ("Position", "CarData"):
+        if m.topic not in ("Position", "Position.z", "CarData", "CarData.z"):
             free_sm.process_message(m.topic, m.data, m.timestamp)
 
     samples: list[FrameSample] = []
@@ -890,24 +971,42 @@ def simulate_jsonstream_dir(
     t0 = stream_msgs[0].timestamp
     t1 = stream_msgs[-1].timestamp
     ev_idx = 0
-    for t_eval in np.arange(t0 + 10.0, t1, tick_s):
+    for t_eval in np.arange(t0, t1, tick_s):
         t_f = float(t_eval)
         while ev_idx < len(stream_msgs) and stream_msgs[ev_idx].timestamp <= t_f:
             m = stream_msgs[ev_idx]
             gt_sm.process_message(m.topic, m.data, m.timestamp)
-            if m.topic not in ("Position", "CarData"):
+            if m.topic not in ("Position", "Position.z", "CarData", "CarData.z"):
                 free_sm.process_message(m.topic, m.data, m.timestamp)
             ev_idx += 1
 
         if free_sm._estimator is None:
             continue
         est_map = free_sm._estimator.estimate(t_f)
+        if t_f < t0 + 10.0:
+            continue
+        clock_offset = gt_sm._clock_offset()
         for rn, gt_drv in gt_sm._drivers.items():
-            if gt_drv.x == 0.0 and gt_drv.y == 0.0:
+            # Align ground-truth GPS sample to exact evaluation timestamp t_f
+            # rather than reading the raw last sample of the most recent batch.
+            true_x, true_y, true_d = gt_drv.x, gt_drv.y, gt_drv.relative_distance
+            pos_buf = gt_sm._pos_samples.get(rn)
+            if pos_buf and clock_offset is not None:
+                target_t = t_f - clock_offset
+                if len(pos_buf) >= 2 and pos_buf[0][0] <= target_t <= pos_buf[-1][0]:
+                    ts_b = np.array([p[0] for p in pos_buf], dtype=np.float64)
+                    xs_b = np.array([p[1] for p in pos_buf], dtype=np.float64)
+                    ys_b = np.array([p[2] for p in pos_buf], dtype=np.float64)
+                    ds_b = np.array([p[3] for p in pos_buf], dtype=np.float64)
+                    true_x = float(np.interp(target_t, ts_b, xs_b))
+                    true_y = float(np.interp(target_t, ts_b, ys_b))
+                    true_d = float(interpolate_circular_d(np.array([target_t]), ts_b, ds_b)[0])
+                elif abs(target_t - pos_buf[-1][0]) > 2.5:
+                    continue
+            if true_x == 0.0 and true_y == 0.0:
                 continue
             est_pos = est_map.get(rn)
             est_vis = est_pos is not None and (est_pos.x != 0.0 or est_pos.y != 0.0)
-            true_d = gt_drv.relative_distance
             p_val = gt_drv.position
             pos_group = "p1" if p_val == 1 else ("p2_p10" if p_val and p_val <= 10 else "p11_p20")
             samples.append(
@@ -920,8 +1019,8 @@ def simulate_jsonstream_dir(
                     est_d=est_pos.relative_distance if est_pos else 0.0,
                     est_stale=est_pos.stale if est_pos else False,
                     est_visible=est_vis,
-                    true_x=gt_drv.x,
-                    true_y=gt_drv.y,
+                    true_x=true_x,
+                    true_y=true_y,
                     true_d=true_d,
                     true_in_pit=gt_drv.in_pit,
                     track_status=gt_sm._status,

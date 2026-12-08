@@ -1,4 +1,4 @@
-"""Export benchmark results to JSON, CSV, and a structured Markdown report."""
+"""Export real-world benchmark results to JSON, CSV, and a structured Markdown report."""
 
 from __future__ import annotations
 
@@ -8,14 +8,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from services.live_position_estimator import _STATUS_PACE
 from .metrics import aggregate_evaluations
 
 
-def _fmt(val: Any, suffix: str = "") -> str:
+def _fmt(val: Any, suffix: str = "", digits: int = 2) -> str:
     if val is None:
         return "—"
     if isinstance(val, float):
-        return f"{val:.2f}{suffix}"
+        return f"{val:.{digits}f}{suffix}"
     return f"{val}{suffix}"
 
 
@@ -47,21 +48,21 @@ def write_benchmark_outputs(
     """Write ``results.json``, ``per_track_summary.csv``, and ``report.md``."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Group evaluations by (session_code, mode, full_race)
-    race_mini = [e for e in evaluations if e["session_code"] == "R" and e["mode"] == "with_minisectors" and not e["full_race"]]
-    race_nomini = [e for e in evaluations if e["session_code"] == "R" and e["mode"] == "no_minisectors" and not e["full_race"]]
-    race_full_mini = [e for e in evaluations if e["session_code"] == "R" and e["mode"] == "with_minisectors" and e["full_race"]]
-    race_full_nomini = [e for e in evaluations if e["session_code"] == "R" and e["mode"] == "no_minisectors" and e["full_race"]]
-    quali_mini = [e for e in evaluations if e["session_code"] == "Q" and e["mode"] == "with_minisectors"]
-    quali_nomini = [e for e in evaluations if e["session_code"] == "Q" and e["mode"] == "no_minisectors"]
+    # Group evaluations by real-world suite
+    race_real = [e for e in evaluations if e["session_code"] == "R" and e["mode"] != "jsonstream" and not e["full_race"]]
+    race_full_real = [e for e in evaluations if e["session_code"] == "R" and e["mode"] != "jsonstream" and e["full_race"]]
+    sprint_real = [e for e in evaluations if e["session_code"] == "S" and e["mode"] != "jsonstream"]
+    quali_real = [e for e in evaluations if e["session_code"] == "Q" and e["mode"] != "jsonstream"]
+    sq_real = [e for e in evaluations if e["session_code"] == "SQ" and e["mode"] != "jsonstream"]
+    jsonstream_evals = [e for e in evaluations if e["mode"] == "jsonstream"]
 
     aggregates = {
-        "race_with_minisectors": aggregate_evaluations(race_mini),
-        "race_no_minisectors": aggregate_evaluations(race_nomini),
-        "race_full_with_minisectors": aggregate_evaluations(race_full_mini),
-        "race_full_no_minisectors": aggregate_evaluations(race_full_nomini),
-        "quali_with_minisectors": aggregate_evaluations(quali_mini),
-        "quali_no_minisectors": aggregate_evaluations(quali_nomini),
+        "race_real": aggregate_evaluations(race_real),
+        "race_full_real": aggregate_evaluations(race_full_real),
+        "sprint_real": aggregate_evaluations(sprint_real),
+        "quali_real": aggregate_evaluations(quali_real),
+        "sprint_quali_real": aggregate_evaluations(sq_real),
+        "jsonstream": aggregate_evaluations(jsonstream_evals),
     }
 
     # 1. results.json
@@ -103,6 +104,7 @@ def write_benchmark_outputs(
         "stale_pct",
         "false_on_track_pct",
         "ordering_accuracy_pct",
+        "backward_step_rate",
         "jump_2_5pct_rate",
         "jump_5pct_rate",
         "pit_exit_true_dist_median",
@@ -140,6 +142,7 @@ def write_benchmark_outputs(
                     "stale_pct": cov.get("stale_pct"),
                     "false_on_track_pct": cov.get("false_on_track_pct"),
                     "ordering_accuracy_pct": ord_.get("ordering_accuracy_pct"),
+                    "backward_step_rate": sm.get("backward_step_rate"),
                     "jump_2_5pct_rate": sm.get("jump_2_5pct_rate"),
                     "jump_5pct_rate": sm.get("jump_5pct_rate"),
                     "pit_exit_true_dist_median": e.get("pit_exit_true_dist_median"),
@@ -147,112 +150,136 @@ def write_benchmark_outputs(
                 }
             )
 
-    # 3. report.md
+    # 3. report.md (ordered by user priority: Smoothness -> Ordering -> Accuracy -> Coverage)
     lines: list[str] = [
-        "# Live Position Estimator — All-Track Historical Benchmark Report",
+        "# Live Position Estimator — Real-World Historical Benchmark Report",
         "",
-        f"Generated: `{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}`",
+        f"Generated: `{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}`  ",
+        "Inputs: **100% real-world timing data** (zero synthetic mini-sector crossings).",
         "",
-        "## Executive Summary",
+        "## Executive Summary (Priority Order: Smoothness → Ordering → Accuracy → Coverage)",
         "",
-        "| Suite | Tracks | Samples | Median Err (% lap) | Median Err (m) | P95 Err (% lap) | P95 Err (m) | Bias (% lap) | Ordering Acc | Coverage | Jump >2.5% |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Suite | Tracks | Samples | Backward % | Jump >2.5% | Jump >5% | Ordering Acc | Median (% / m) | P95 (% / m) | Worst P95 | Bias | Coverage | False On-Track |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     suite_labels = [
-        ("race_with_minisectors", "Race (with mini-sectors)"),
-        ("race_no_minisectors", "Race (no mini-sectors)"),
-        ("race_full_with_minisectors", "Full Race (with mini-sectors)"),
-        ("race_full_no_minisectors", "Full Race (no mini-sectors)"),
-        ("quali_with_minisectors", "Qualifying (with mini-sectors)"),
-        ("quali_no_minisectors", "Qualifying (no mini-sectors)"),
+        ("race_real", "Race (real OpenF1)"),
+        ("race_full_real", "Full Race (real OpenF1)"),
+        ("sprint_real", "Sprint (real OpenF1)"),
+        ("quali_real", "Qualifying (real OpenF1)"),
+        ("sprint_quali_real", "Sprint Qualifying (real OpenF1)"),
+        ("jsonstream", "Recorded SignalR (.jsonStream)"),
     ]
     for key, title in suite_labels:
         ag = aggregates[key]
         if ag.get("tracks_count", 0) == 0:
             continue
+        worst_str = f"{ag['worst_p95_pct']:.2f}% (`{ag['worst_p95_track']}`)"
         lines.append(
             f"| {title} | {ag['tracks_count']} | {ag['total_samples']:,} | "
-            f"{ag['macro_median_pct']:.2f}% | {ag['macro_median_m']:.0f} m | "
-            f"{ag['macro_p95_pct']:.2f}% | {ag['macro_p95_m']:.0f} m | "
-            f"{ag['macro_signed_bias_pct']:+.2f}% | {_fmt(ag['macro_ordering_accuracy_pct'], '%')} | "
-            f"{ag['macro_coverage_pct']:.1f}% | {ag['macro_jump_2_5pct_rate']:.2f}% |"
+            f"{ag['macro_backward_step_rate']:.3f}% | {ag['macro_jump_2_5pct_rate']:.3f}% | {ag['macro_jump_5pct_rate']:.3f}% | "
+            f"{_fmt(ag['macro_ordering_accuracy_pct'], '%')} | "
+            f"{ag['macro_median_pct']:.2f}% ({ag['macro_median_m']:.0f} m) | "
+            f"{ag['macro_p95_pct']:.2f}% ({ag['macro_p95_m']:.0f} m) | "
+            f"{worst_str} | {ag['macro_signed_bias_pct']:+.2f}% | "
+            f"{ag['macro_coverage_pct']:.1f}% | {ag['macro_false_on_track_pct']:.2f}% |"
         )
     lines.append("")
 
-    # Per-Track Race Leaderboard (with mini-sectors vs no mini-sectors)
-    if race_mini:
-        nomini_by_slug = {e["slug"]: e for e in race_nomini}
-        sorted_tracks = sorted(race_mini, key=lambda e: e["overall"].get("median_pct", 999.0))
+    # Per-Track Race Leaderboard
+    if race_real:
+        sorted_tracks = sorted(race_real, key=lambda e: e["overall"].get("median_pct", 999.0))
         lines.extend(
             [
-                "## Per-Track Leaderboard (Race)",
+                "## Per-Track Leaderboard (Race — Real OpenF1 Inputs)",
                 "",
-                "| Rank | Circuit | Length | Mini-Sectors | Median (w/ Mini) | P95 (w/ Mini) | Median (No Mini) | Bias (w/ Mini) | Order Acc | Coverage | True Pit Exit |",
-                "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| Rank | Circuit | Length | Backward % | Jump >2.5% | Order Acc | Median | P95 | P99 | Bias | Coverage | False On-Track | True Pit Exit |",
+                "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for rank, e in enumerate(sorted_tracks, start=1):
             ov = e["overall"]
-            nm = nomini_by_slug.get(e["slug"], {}).get("overall", {})
-            nm_str = f"{nm['median_pct']:.2f}% ({nm['median_m']:.0f} m)" if nm.get("n") else "—"
+            sm = e["smoothness"]
+            cov = e["coverage"]
             pit_str = f"{e['pit_exit_true_dist_median'] * 100:.1f}%" if e.get("pit_exit_true_dist_median") is not None else "—"
             lines.append(
-                f"| {rank} | {e['event_name']} (`{e['slug']}`) | {e['track_length_m']:.0f} m | {e['mini_total']} | "
+                f"| {rank} | {e['event_name']} (`{e['slug']}`) | {e['track_length_m']:.0f} m | "
+                f"{sm['backward_step_rate']:.3f}% | {sm['jump_2_5pct_rate']:.3f}% | "
+                f"{_fmt(e['ordering'].get('ordering_accuracy_pct'), '%')} | "
                 f"{ov['median_pct']:.2f}% ({ov['median_m']:.0f} m) | {ov['p95_pct']:.2f}% ({ov['p95_m']:.0f} m) | "
-                f"{nm_str} | {ov['signed_bias_median_pct']:+.2f}% | "
-                f"{_fmt(e['ordering'].get('ordering_accuracy_pct'), '%')} | {e['coverage']['coverage_pct']:.1f}% | {pit_str} |"
+                f"{ov['p99_pct']:.2f}% | {ov['signed_bias_median_pct']:+.2f}% | "
+                f"{cov['coverage_pct']:.1f}% | {cov['false_on_track_pct']:.2f}% | {pit_str} |"
             )
         lines.append("")
 
     # Full-Race Completeness Table
-    if race_full_mini:
-        full_nm_by_slug = {e["slug"]: e for e in race_full_nomini}
+    if race_full_real:
         lines.extend(
             [
                 "## Complete-Race Validation",
                 "",
-                "| Circuit | Samples | Median (w/ Mini) | P95 (w/ Mini) | Median (No Mini) | P95 (No Mini) | Order Acc | Jump >2.5% |",
-                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| Circuit | Samples | Backward % | Jump >2.5% | Jump >5% | Order Acc | Median | P95 | Bias | Coverage | False On-Track |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
-        for e in race_full_mini:
-            ov = e["overall"]
-            nm = full_nm_by_slug.get(e["slug"], {}).get("overall", {})
+        for e in race_full_real:
+            ov, sm, cov = e["overall"], e["smoothness"], e["coverage"]
             lines.append(
-                f"| {e['event_name']} | {ov['n']:,} | {ov['median_pct']:.2f}% ({ov['median_m']:.0f} m) | "
-                f"{ov['p95_pct']:.2f}% ({ov['p95_m']:.0f} m) | "
-                f"{_fmt(nm.get('median_pct'), '%')} | {_fmt(nm.get('p95_pct'), '%')} | "
-                f"{_fmt(e['ordering'].get('ordering_accuracy_pct'), '%')} | {e['smoothness']['jump_2_5pct_rate']:.2f}% |"
+                f"| {e['event_name']} | {ov['n']:,} | {sm['backward_step_rate']:.3f}% | "
+                f"{sm['jump_2_5pct_rate']:.3f}% | {sm['jump_5pct_rate']:.3f}% | "
+                f"{_fmt(e['ordering'].get('ordering_accuracy_pct'), '%')} | "
+                f"{ov['median_pct']:.2f}% ({ov['median_m']:.0f} m) | {ov['p95_pct']:.2f}% ({ov['p95_m']:.0f} m) | "
+                f"{ov['signed_bias_median_pct']:+.2f}% | {cov['coverage_pct']:.1f}% | {cov['false_on_track_pct']:.2f}% |"
             )
         lines.append("")
 
-    # Qualifying Table
-    if quali_mini:
-        q_nm_by_slug = {e["slug"]: e for e in quali_nomini}
+    # Sprint Table
+    if sprint_real:
         lines.extend(
             [
-                "## Qualifying Validation (`is_race=False`, No Gap Fusion)",
+                "## Sprint Validation (`S` — Full Sprint Distance)",
                 "",
-                "| Circuit | Samples | Median (w/ Mini) | P95 (w/ Mini) | Median (No Mini) | Bias (w/ Mini) | Coverage | Stale % |",
-                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| Circuit | Samples | Backward % | Jump >2.5% | Order Acc | Median | P95 | Bias | Coverage |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
-        for e in sorted(quali_mini, key=lambda x: x["overall"].get("median_pct", 999.0)):
-            ov = e["overall"]
-            nm = q_nm_by_slug.get(e["slug"], {}).get("overall", {})
+        for e in sorted(sprint_real, key=lambda x: x["overall"].get("median_pct", 999.0)):
+            ov, sm, cov = e["overall"], e["smoothness"], e["coverage"]
             lines.append(
-                f"| {e['event_name']} | {ov['n']:,} | {ov['median_pct']:.2f}% ({ov['median_m']:.0f} m) | "
-                f"{ov['p95_pct']:.2f}% ({ov['p95_m']:.0f} m) | {_fmt(nm.get('median_pct'), '%')} | "
-                f"{ov['signed_bias_median_pct']:+.2f}% | {e['coverage']['coverage_pct']:.1f}% | "
-                f"{e['coverage']['stale_pct']:.1f}% |"
+                f"| {e['event_name']} (`{e['slug']}`) | {ov['n']:,} | {sm['backward_step_rate']:.3f}% | "
+                f"{sm['jump_2_5pct_rate']:.3f}% | {_fmt(e['ordering'].get('ordering_accuracy_pct'), '%')} | "
+                f"{ov['median_pct']:.2f}% ({ov['median_m']:.0f} m) | {ov['p95_pct']:.2f}% ({ov['p95_m']:.0f} m) | "
+                f"{ov['signed_bias_median_pct']:+.2f}% | {cov['coverage_pct']:.1f}% |"
             )
         lines.append("")
 
-    # Regime Breakdowns for primary Race (with mini-sectors) suite
-    primary = aggregates["race_with_minisectors"]
+    # Qualifying & Sprint Qualifying Tables
+    for label, subset in (("Qualifying (`Q`)", quali_real), ("Sprint Qualifying (`SQ`)", sq_real)):
+        if not subset:
+            continue
+        lines.extend(
+            [
+                f"## {label} Validation (`is_race=False`, Real OpenF1 Inputs)",
+                "",
+                "| Circuit | Samples | Backward % | Jump >2.5% | Median | P95 | Bias | Coverage | Stale % | False On-Track |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for e in sorted(subset, key=lambda x: x["overall"].get("median_pct", 999.0)):
+            ov, sm, cov = e["overall"], e["smoothness"], e["coverage"]
+            lines.append(
+                f"| {e['event_name']} (`{e['slug']}`) | {ov['n']:,} | {sm['backward_step_rate']:.3f}% | "
+                f"{sm['jump_2_5pct_rate']:.3f}% | {ov['median_pct']:.2f}% ({ov['median_m']:.0f} m) | "
+                f"{ov['p95_pct']:.2f}% ({ov['p95_m']:.0f} m) | {ov['signed_bias_median_pct']:+.2f}% | "
+                f"{cov['coverage_pct']:.1f}% | {cov['stale_pct']:.1f}% | {cov['false_on_track_pct']:.2f}% |"
+            )
+        lines.append("")
+
+    # Regime Breakdowns for primary Race suite
+    primary = aggregates["race_real"]
     if primary.get("tracks_count", 0) > 0:
-        lines.append("## Regime Breakdowns (Race — With Mini-Sectors)")
+        lines.append("## Regime Breakdowns (Race — Real OpenF1 Inputs)")
         lines.append("")
         regs = primary.get("regimes") or {}
         lines.extend(_regime_table(regs, "track_status", "Track Status"))
@@ -263,14 +290,16 @@ def write_benchmark_outputs(
         lines.extend(_regime_table(regs, "diagnostics", "Diagnostics"))
 
         obs = primary.get("observed_diagnostics") or {}
+        sc_default = _STATUS_PACE.get("sc", 1.48)
+        vsc_default = _STATUS_PACE.get("vsc", 1.32)
         lines.extend(
             [
                 "### Observed Physical Constants vs. Estimator Defaults",
                 "",
                 f"- **Observed Pit Exit Distance** (vs hardcoded `3.0%`): median `{_fmt(obs.get('pit_exit_dist_median') * 100 if obs.get('pit_exit_dist_median') is not None else None, '%')}`, range `{obs.get('pit_exit_dist_range')}`",
                 f"- **Qualifying-to-Race Median Lap Ratio**: `{_fmt(obs.get('quali_to_race_pace_ratio_median'))}x`",
-                f"- **Observed Safety Car Pace Ratio** (vs hardcoded `1.60x`): `{_fmt(obs.get('sc_pace_ratio_median'))}x`",
-                f"- **Observed VSC Pace Ratio** (vs hardcoded `1.40x`): `{_fmt(obs.get('vsc_pace_ratio_median'))}x`",
+                f"- **Observed Safety Car Pace Ratio** (vs estimator default `{sc_default:.2f}x`): `{_fmt(obs.get('sc_pace_ratio_median'))}x`",
+                f"- **Observed VSC Pace Ratio** (vs estimator default `{vsc_default:.2f}x`): `{_fmt(obs.get('vsc_pace_ratio_median'))}x`",
                 "",
             ]
         )

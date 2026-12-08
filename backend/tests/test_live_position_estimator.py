@@ -83,11 +83,11 @@ def test_track_status_pace_scaling_and_red_flag_freeze():
     est.on_lap_completed("1", 100.0, ts=0.0)
     est.estimate(0.0)
 
-    # Safety car slows advance by ~1.6x
+    # Safety car slows advance by ~1.48x
     est.on_track_status("sc", ts=0.0)
     for t in np.arange(0.5, 10.5, 0.5):
         p_sc = est.estimate(float(t))["1"]
-    assert p_sc.relative_distance == pytest.approx(10.0 / 160.0, abs=0.01)
+    assert p_sc.relative_distance == pytest.approx(10.0 / 148.0, abs=0.01)
 
     # Red flag freezes position
     est.on_track_status("red", ts=10.0)
@@ -290,3 +290,134 @@ def test_quali_adaptive_cooldown_pace():
         p_end = est.estimate(float(t))["44"].relative_distance
     # Over 10s at ~1.6-1.7x pace, advance should be well below normal 0.10 lap
     assert _wrap_signed(p_end - p_start) < 0.075
+
+
+def test_zero_backward_steps_under_sc_and_small_dt():
+    """Regression test (B2): overshoot convergence must never step backward under SC or small dt."""
+    est = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 100.0}, anchor_latency_s=0.0)
+    est.on_lap_completed("1", 100.0, ts=0.0)
+    est.on_track_status("sc", ts=0.0)
+    est.estimate(0.0)
+    for t in np.arange(0.5, 20.5, 0.5):
+        est.estimate(float(t))
+    before = est.estimate(20.0)["1"].relative_distance
+    est.on_mini_sector("1", 0, 1, [8, 8, 8], ts=20.0)
+    after = est.estimate(20.5)["1"].relative_distance
+    assert _wrap_signed(after - before) > 0.0
+
+    # Also verify green flag at small dt=0.1s (multi-client / interleaved history cadence)
+    est2 = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 100.0}, anchor_latency_s=0.0)
+    est2.on_lap_completed("1", 100.0, ts=0.0)
+    est2.estimate(0.0)
+    for t in np.arange(0.1, 10.1, 0.1):
+        est2.estimate(float(t))
+    b2 = est2.estimate(10.0)["1"].relative_distance
+    est2.on_mini_sector("1", 0, 0, [8, 8, 8], ts=10.0)
+    a2 = est2.estimate(10.1)["1"].relative_distance
+    assert _wrap_signed(a2 - b2) > 0.0
+
+
+def test_no_double_advance_on_mid_tick_anchor():
+    """Regression test (B1): an anchor arriving late in a tick advances only by (now_ts - anchor_ts)."""
+    est = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 100.0}, anchor_latency_s=0.0)
+    est.on_lap_completed("1", 100.0, ts=0.0)
+    est.estimate(10.0)
+    # Anchor arrives at t=10.45 -> next estimate at 10.50 should advance target_tau by 0.05s, not 0.50s
+    est.on_lap_completed("1", 100.0, ts=10.45)
+    est.estimate(10.50)
+    assert est._drivers["1"].target_tau == pytest.approx(0.05 / 100.0, abs=1e-5)
+
+
+def test_dt_zero_gap_blend_is_idempotent():
+    """Regression test (B3/C4): calling estimate(t) multiple times at identical timestamp is idempotent."""
+    est = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 100.0}, anchor_latency_s=0.0)
+    est.on_gap_update("1", position=1, gap_s=0.0, ts=0.0)
+    est.on_gap_update("2", position=2, gap_s=5.0, ts=0.0)
+    est.on_lap_completed("1", 100.0, ts=0.0)
+    est.estimate(0.0)
+    for t in np.arange(0.5, 6.5, 0.5):
+        est.estimate(float(t))
+    est.on_lap_completed("2", 100.0, ts=6.5)
+    p_first = est.estimate(8.0)["2"].relative_distance
+    t_first = est._drivers["2"].target_tau
+    for _ in range(5):
+        p_dup = est.estimate(8.0)["2"].relative_distance
+        assert p_dup == pytest.approx(p_first, abs=1e-12)
+        assert est._drivers["2"].target_tau == pytest.approx(t_first, abs=1e-12)
+
+
+def test_lap1_unseeded_mini_counts_ignored_until_seeded():
+    """Regression test (C1): growing _mini_counts=[1,0,0] on Lap 1 must not teleport to end of S1."""
+    est = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 100.0}, anchor_latency_s=0.0)
+    est.on_mini_sector("1", sector_idx=0, seg_idx=0, mini_counts=[1, 0, 0], ts=3.0)
+    out = est.estimate(3.0)
+    assert "1" not in out or (out["1"].x == 0.0 and out["1"].y == 0.0)
+
+
+def test_live_state_deduplicates_lap_anchors_and_clears_p1_gap():
+    """Regression test (C5/D2): single lap crossing appends lap_times once, P1 clears stale gap, malformed gap safe."""
+    from services.live_state import _parse_gap_seconds
+
+    assert _parse_gap_seconds("+.") is None
+    assert _parse_gap_seconds(" +1.250 ") == pytest.approx(1.25)
+
+    sm = LiveStateManager(
+        session_type="R",
+        track_norm={"x_min": 0.0, "y_min": 0.0, "scale": 1.0},
+        track_points=_circle_track(200),
+        estimator_profile={"ref_lap_time": 90.0, "mini_counts": [8, 8, 8]},
+        enable_estimator=True,
+    )
+    assert sm._mini_counts == [8, 8, 8]
+    sm.process_message("TimingData", {"Lines": {"1": {"Position": "2", "NumberOfLaps": 1, "GapToLeader": "+3.500"}}}, 1000.0)
+    sm.process_message(
+        "TimingData",
+        {"Lines": {"1": {"LastLapTime": {"Value": "1:30.000"}, "NumberOfLaps": 2, "Sectors": {"2": {"Value": "28.000"}}}}},
+        1090.0,
+    )
+    assert list(sm._estimator._drivers["1"].lap_times) == [90.0]
+
+    # Taking P1 clears stale gap
+    sm.process_message("TimingData", {"Lines": {"1": {"Position": "1", "GapToLeader": ""}}}, 1095.0)
+    assert sm._drivers["1"].gap == ""
+    assert sm._estimator._drivers["1"].gap_s is None
+
+
+def test_openf1_country_disambiguation_and_exact_sf_endpoints():
+    """Regression test (C2/B1): country fallback filters by location and build_profile_from_lap brackets exact S/F."""
+    from services.openf1_track import _filter_sessions_by_location, _slugify
+
+    assert _slugify("Monte Carlo") == "monaco"
+    assert _slugify("Yas Marina") == "yas-island"
+
+    spain_rows = [
+        {"session_key": 1, "location": "Barcelona", "circuit_short_name": "Catalunya"},
+        {"session_key": 2, "location": "Madrid", "circuit_short_name": "Madrid"},
+    ]
+    assert [r["session_key"] for r in _filter_sessions_by_location(spain_rows, "Madrid")] == [2]
+    assert _filter_sessions_by_location([spain_rows[0]], "Madrid") == []
+
+    # Bracketed samples [start - 1s, start + lap_dur + 1s] should produce zero S/F closing gap
+    start = datetime(2025, 3, 15, 5, 0, 0, tzinfo=timezone.utc)
+    lap_dur = 80.0
+    ts_s = np.linspace(-1.0, lap_dur + 1.0, 260)
+    loc_rows = [
+        {
+            "date": (start + timedelta(seconds=float(t))).isoformat(),
+            "x": float(5000.0 * math.cos(2.0 * math.pi * (t / lap_dur))),
+            "y": float(5000.0 * math.sin(2.0 * math.pi * (t / lap_dur))),
+        }
+        for t in ts_s
+    ]
+    prof = build_profile_from_lap(
+        loc_rows,
+        {"date_start": start.isoformat(), "lap_duration": lap_dur, "duration_sector_1": 25.0, "duration_sector_2": 30.0, "duration_sector_3": 25.0},
+        circuit_name="Exact SF",
+        mini_counts=[8, 9, 8],
+    )
+    assert prof is not None
+    assert prof["estimator_profile"]["mini_counts"] == [8, 9, 8]
+    assert prof["sector_boundaries"]["total"] == 360
+    # Track point 0 must sit right at angle 0 (cos=1, sin=0 -> max x, mid y)
+    p0 = prof["track_points"][0]
+    assert p0["x"] > 0.90 and abs(p0["y"] - 0.5) < 0.02

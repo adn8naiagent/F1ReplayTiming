@@ -21,9 +21,12 @@ from scripts.benchmark.report import write_benchmark_outputs
 from scripts.benchmark.simulator import (
     FrameSample,
     SimulationResult,
+    _compute_gt_in_pit_mask,
     interpolate_circular_d,
     parse_openf1_gap,
     parse_race_control_status,
+    project_xy_to_track,
+    simulate_jsonstream_dir,
     simulate_openf1_session,
 )
 from services.openf1_track import build_profile_from_lap
@@ -161,7 +164,10 @@ def test_end_to_end_offline_simulation_and_report(tmp_path: Path):
         encoding="utf-8",
     )
 
-    sim = simulate_openf1_session(sdir, mode="with_minisectors", latency_s=0.5)
+    with pytest.raises(ValueError, match="Synthetic mini-sector"):
+        simulate_openf1_session(sdir, mode="with_minisectors")
+
+    sim = simulate_openf1_session(sdir, mode="real_openf1")
     ev = evaluate_simulation(sim)
     assert ev["overall"]["n"] > 400
     assert ev["overall"]["median_pct"] < 2.0
@@ -170,8 +176,92 @@ def test_end_to_end_offline_simulation_and_report(tmp_path: Path):
 
     agg = aggregate_evaluations([ev])
     assert agg["tracks_count"] == 1
+    assert "macro_backward_step_rate" in agg
+    assert "worst_p95_pct" in agg
 
     out_paths = write_benchmark_outputs([ev], tmp_path / "out")
     assert out_paths["results_json"].is_file()
     assert out_paths["summary_csv"].is_file()
     assert out_paths["report_md"].is_file()
+
+
+def test_continuous_segment_projection_and_crossover_continuity():
+    """Verify continuous segment projection and figure-8 crossover continuity."""
+    # Figure-8 track: x = sin(t), y = sin(2t) crosses origin at t=0 (d=0) and t=pi (d=0.5)
+    t = np.linspace(0.0, 2.0 * math.pi, 361)
+    xy = np.column_stack([0.5 + 0.4 * np.sin(t), 0.5 + 0.3 * np.sin(2.0 * t)])
+    segs = np.hypot(np.diff(xy[:, 0]), np.diff(xy[:, 1]))
+    frac = np.concatenate(([0.0], np.cumsum(segs)))
+    frac /= frac[-1]
+
+    # Car drives smoothly across the crossover at t=pi (d=0.5)
+    car_t = np.linspace(math.pi - 0.25, math.pi + 0.25, 25)
+    car_ts = np.linspace(0.0, 6.0, 25)
+    car_x = 0.5 + 0.4 * np.sin(car_t)
+    car_y = 0.5 + 0.3 * np.sin(2.0 * car_t)
+
+    d_proj, _ = project_xy_to_track(car_x, car_y, xy, frac, ts=car_ts)
+    # Must stay smoothly near d=0.5 and NEVER jump to d=0.0 across the crossover
+    assert np.all(np.abs(d_proj - 0.5) < 0.12)
+    assert np.max(np.abs(np.diff(d_proj))) < 0.03
+
+
+def test_gt_pit_mask_catches_quali_garage_and_pit_queue():
+    """Stationary car in garage or pit-exit queue must be marked true_in_pit in Qualifying."""
+    eval_ts = np.arange(0.0, 20.0, 0.5)
+    # Stationary for first 10s (speed 0), then driving at 50 m/s
+    tr = {
+        "ts": eval_ts,
+        "speed_mps": np.where(eval_ts < 10.0, 0.5, 50.0),
+    }
+    mask = _compute_gt_in_pit_mask(eval_ts, tr, pit_intervals=[], is_race=False, status_at_fn=lambda _: "green")
+    assert mask[:18].all()
+    assert not mask[22:].any()
+
+
+def test_simulate_jsonstream_dir_interpolates_ground_truth(tmp_path: Path):
+    """End-to-end test of simulate_jsonstream_dir with recorded TimingData + Position."""
+    import base64
+    import zlib
+
+    angles = np.linspace(0.0, 2.0 * math.pi, 360, endpoint=False)
+    radius = 8000.0
+    t0 = datetime(2025, 4, 13, 15, 0, 0, tzinfo=timezone.utc)
+    prof_loc = [
+        {
+            "date": (t0 + timedelta(seconds=float(i / 360.0 * 80.0))).isoformat(),
+            "x": float(radius * math.cos(a)),
+            "y": float(radius * math.sin(a)),
+        }
+        for i, a in enumerate(angles)
+    ]
+    profile = build_profile_from_lap(
+        prof_loc,
+        {"lap_duration": 80.0, "duration_sector_1": 25.0, "duration_sector_2": 30.0, "duration_sector_3": 25.0},
+        circuit_name="Stream GP",
+    )
+    assert profile is not None
+
+    sdir = tmp_path / "stream_dir"
+    sdir.mkdir()
+    (sdir / "DriverList.json").write_text(json.dumps({"1": {"Tla": "VER", "TeamName": "RBR", "TeamColour": "3671C6"}}))
+
+    # Write TimingData.jsonStream + Position.z.jsonStream for 30s
+    td_lines = ['00:00:00.000{"Lines":{"1":{"Position":"1","NumberOfLaps":1}}}']
+    pos_lines = []
+    for sec in range(0, 35):
+        ang = 2.0 * math.pi * ((sec / 80.0) % 1.0)
+        ts_iso = (t0 + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        payload = {"Position": [{"Timestamp": ts_iso, "Entries": {"1": {"X": radius * math.cos(ang), "Y": radius * math.sin(ang), "Z": 0, "Status": "OnTrack"}}}]}
+        comp = base64.b64encode(zlib.compress(json.dumps(payload).encode(), wbits=-zlib.MAX_WBITS)).decode()
+        pos_lines.append(f'00:00:{sec:02d}.000"{comp}"')
+        if sec in (0, 25):
+            td_lines.append(f'00:00:{sec:02d}.000{{"Lines":{{"1":{{"Sectors":{{"0":{{"Value":"25.000"}}}}}}}}}}' if sec == 25 else '00:00:00.500{"Lines":{"1":{"LastLapTime":{"Value":"1:20.000"}}}}')
+    (sdir / "TimingData.jsonStream").write_text("\n".join(td_lines) + "\n")
+    (sdir / "Position.z.jsonStream").write_text("\n".join(pos_lines) + "\n")
+
+    sim = simulate_jsonstream_dir(sdir, profile, session_code="R", tick_s=0.5)
+    ev = evaluate_simulation(sim)
+    assert ev["mode"] == "jsonstream"
+    assert ev["overall"]["n"] >= 30
+    assert ev["overall"]["median_pct"] < 5.0

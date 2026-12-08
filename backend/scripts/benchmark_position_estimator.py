@@ -105,18 +105,29 @@ def run_synthetic_benchmark() -> tuple[float, float]:
     return median_err, p95_err
 
 
-def run_openf1_benchmark(args: argparse.Namespace) -> int:
+def _eval_one_session(task: tuple[str, float]) -> dict:
+    """Worker entrypoint for parallel offline simulation across CPU cores."""
+    sdir_str, latency_s = task
     from scripts.benchmark.metrics import evaluate_simulation
+    from scripts.benchmark.simulator import simulate_openf1_session
+
+    sim = simulate_openf1_session(Path(sdir_str), mode="real_openf1", latency_s=latency_s)
+    return evaluate_simulation(sim)
+
+
+def run_openf1_benchmark(args: argparse.Namespace) -> int:
+    from concurrent.futures import ProcessPoolExecutor
+
     from scripts.benchmark.openf1_fetcher import (
         DEFAULT_CACHE_DIR,
         DEFAULT_FULL_RACE_SLUGS,
         DEFAULT_QUALI_SLUGS,
+        DEFAULT_SPRINT_SLUGS,
         OpenF1Client,
         ensure_session_cached,
         load_calendar_tracks,
     )
     from scripts.benchmark.report import write_benchmark_outputs
-    from scripts.benchmark.simulator import simulate_openf1_session
 
     cache_root = Path(args.cache_dir) if args.cache_dir else DEFAULT_CACHE_DIR
     out_dir = Path(args.out_dir)
@@ -135,94 +146,82 @@ def run_openf1_benchmark(args: argparse.Namespace) -> int:
     if args.quali_all:
         quali_slugs = {t["slug"] for t in tracks}
 
+    sprint_slugs = set(DEFAULT_SPRINT_SLUGS) if not args.tracks else ({t["slug"] for t in tracks} & set(DEFAULT_SPRINT_SLUGS))
     full_race_slugs = set(args.full_race_tracks) if args.full_race_tracks is not None else (
         set(DEFAULT_FULL_RACE_SLUGS) if args.openf1_all else set()
     )
 
-    modes = args.modes or ["with_minisectors", "no_minisectors"]
-    evaluations: list[dict] = []
-
+    # 1. Ensure all requested sessions are cached (serial polite rate-limited fetch)
+    cached_jobs: list[tuple[str, str, Path]] = []
     with OpenF1Client() as client:
         for idx, track in enumerate(tracks, start=1):
             slug = track["slug"]
-            print(f"[{idx}/{len(tracks)}] {track['event_name']} ({slug}, {track['year']})...", flush=True)
+            print(f"[{idx}/{len(tracks)}] Checking cache: {track['event_name']} ({slug}, {track['year']})...", flush=True)
 
-            # 1. Windowed Race
             sdir = ensure_session_cached(
-                track,
-                session_code="R",
-                full_race=False,
-                cache_root=cache_root,
-                offline=args.offline,
-                client=client,
+                track, session_code="R", full_race=False, cache_root=cache_root, offline=args.offline, client=client
             )
             if sdir is not None:
-                for mode in modes:
-                    sim = simulate_openf1_session(sdir, mode=mode, latency_s=args.latency)
-                    ev = evaluate_simulation(sim)
-                    evaluations.append(ev)
-                    ov = ev["overall"]
-                    if ov.get("n", 0) > 0:
-                        print(
-                            f"    Race [{mode:<16}] n={ov['n']:>6,}  med={ov['median_pct']:.2f}% ({ov['median_m']:.0f}m)  "
-                            f"p95={ov['p95_pct']:.2f}% ({ov['p95_m']:.0f}m)  bias={ov['signed_bias_median_pct']:+.2f}%  "
-                            f"ord={ev['ordering']['ordering_accuracy_pct']}%  cov={ev['coverage']['coverage_pct']:.1f}%",
-                            flush=True,
-                        )
+                cached_jobs.append((f"Race  {slug}", "R", sdir))
             else:
                 print(f"    Race skipped (unavailable in OpenF1 / cache)", flush=True)
 
-            # 2. Full Race (for selected completeness tracks)
             if slug in full_race_slugs:
                 sdir_full = ensure_session_cached(
-                    track,
-                    session_code="R",
-                    full_race=True,
-                    cache_root=cache_root,
-                    offline=args.offline,
-                    client=client,
+                    track, session_code="R", full_race=True, cache_root=cache_root, offline=args.offline, client=client
                 )
                 if sdir_full is not None:
-                    for mode in modes:
-                        sim = simulate_openf1_session(sdir_full, mode=mode, latency_s=args.latency)
-                        ev = evaluate_simulation(sim)
-                        evaluations.append(ev)
-                        ov = ev["overall"]
-                        if ov.get("n", 0) > 0:
-                            print(
-                                f"    FULL [{mode:<16}] n={ov['n']:>6,}  med={ov['median_pct']:.2f}% ({ov['median_m']:.0f}m)  "
-                                f"p95={ov['p95_pct']:.2f}% ({ov['p95_m']:.0f}m)  bias={ov['signed_bias_median_pct']:+.2f}%  "
-                                f"ord={ev['ordering']['ordering_accuracy_pct']}%",
-                                flush=True,
-                            )
+                    cached_jobs.append((f"FULL  {slug}", "R", sdir_full))
 
-            # 3. Qualifying (if enabled and track in quali subset)
             if args.include_quali and slug in quali_slugs:
                 sdir_q = ensure_session_cached(
-                    track,
-                    session_code="Q",
-                    full_race=False,
-                    cache_root=cache_root,
-                    offline=args.offline,
-                    client=client,
+                    track, session_code="Q", full_race=False, cache_root=cache_root, offline=args.offline, client=client
                 )
                 if sdir_q is not None:
-                    for mode in modes:
-                        sim = simulate_openf1_session(sdir_q, mode=mode, latency_s=args.latency)
-                        ev = evaluate_simulation(sim)
-                        evaluations.append(ev)
-                        ov = ev["overall"]
-                        if ov.get("n", 0) > 0:
-                            print(
-                                f"    Quali[{mode:<16}] n={ov['n']:>6,}  med={ov['median_pct']:.2f}% ({ov['median_m']:.0f}m)  "
-                                f"p95={ov['p95_pct']:.2f}% ({ov['p95_m']:.0f}m)  bias={ov['signed_bias_median_pct']:+.2f}%  "
-                                f"cov={ev['coverage']['coverage_pct']:.1f}%",
-                                flush=True,
-                            )
+                    cached_jobs.append((f"Quali {slug}", "Q", sdir_q))
 
-    if not evaluations:
-        print("No sessions evaluated.", file=sys.stderr)
+            if args.include_sprint and slug in sprint_slugs:
+                for scode, slabel in (("S", "Sprnt"), ("SQ", "SprQ ")):
+                    sdir_s = ensure_session_cached(
+                        track, session_code=scode, full_race=False, cache_root=cache_root, offline=args.offline, client=client
+                    )
+                    if sdir_s is not None:
+                        cached_jobs.append((f"{slabel} {slug}", scode, sdir_s))
+
+    if not cached_jobs:
+        print("No sessions cached or available to evaluate.", file=sys.stderr)
         return 1
+
+    # 2. Simulate all cached sessions (parallelized across CPU cores when workers > 1)
+    workers = max(1, int(args.workers))
+    tasks = [(str(sdir), float(args.latency)) for _, _, sdir in cached_jobs]
+    print(f"\nSimulating {len(tasks)} real-world sessions with {workers} worker(s)...", flush=True)
+
+    evaluations: list[dict] = []
+    if workers > 1 and len(tasks) > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for (label, _, _), ev in zip(cached_jobs, pool.map(_eval_one_session, tasks)):
+                evaluations.append(ev)
+                ov, sm = ev["overall"], ev["smoothness"]
+                if ov.get("n", 0) > 0:
+                    print(
+                        f"  {label:<24} n={ov['n']:>7,}  bwd={sm['backward_step_rate']:.3f}%  j2.5={sm['jump_2_5pct_rate']:.3f}%  "
+                        f"ord={ev['ordering']['ordering_accuracy_pct']}%  med={ov['median_pct']:.2f}% ({ov['median_m']:.0f}m)  "
+                        f"p95={ov['p95_pct']:.2f}% ({ov['p95_m']:.0f}m)  bias={ov['signed_bias_median_pct']:+.2f}%",
+                        flush=True,
+                    )
+    else:
+        for (label, _, _), task in zip(cached_jobs, tasks):
+            ev = _eval_one_session(task)
+            evaluations.append(ev)
+            ov, sm = ev["overall"], ev["smoothness"]
+            if ov.get("n", 0) > 0:
+                print(
+                    f"  {label:<24} n={ov['n']:>7,}  bwd={sm['backward_step_rate']:.3f}%  j2.5={sm['jump_2_5pct_rate']:.3f}%  "
+                    f"ord={ev['ordering']['ordering_accuracy_pct']}%  med={ov['median_pct']:.2f}% ({ov['median_m']:.0f}m)  "
+                    f"p95={ov['p95_pct']:.2f}% ({ov['p95_m']:.0f}m)  bias={ov['signed_bias_median_pct']:+.2f}%",
+                    flush=True,
+                )
 
     paths = write_benchmark_outputs(evaluations, out_dir)
     print("\nBenchmark outputs written:")
@@ -261,17 +260,13 @@ def main() -> None:
     parser.add_argument("--openf1-all", action="store_true", help="Run historical OpenF1 benchmark across all tracks")
     parser.add_argument("--tracks", nargs="+", help="Specific track slugs to benchmark (e.g., melbourne monaco)")
     parser.add_argument("--include-quali", action="store_true", help="Also benchmark Qualifying sessions")
+    parser.add_argument("--include-sprint", action="store_true", help="Also benchmark Sprint and Sprint Qualifying sessions")
     parser.add_argument("--quali-all", action="store_true", help="Run Qualifying on all selected tracks")
     parser.add_argument("--full-race-tracks", nargs="*", help="Track slugs to run full race distance")
     parser.add_argument("--no-madrid", action="store_true", help="Skip checking 2026 Madrid")
     parser.add_argument("--offline", action="store_true", help="Use cached OpenF1 data only (no network)")
-    parser.add_argument("--latency", type=float, default=0.5, help="Simulated SignalR latency in seconds (default: 0.5)")
-    parser.add_argument(
-        "--modes",
-        nargs="+",
-        choices=["with_minisectors", "no_minisectors"],
-        help="Estimator modes to evaluate (default: both)",
-    )
+    parser.add_argument("--latency", type=float, default=0.0, help="Uniform event latency offset in seconds (default: 0.0)")
+    parser.add_argument("--workers", type=int, default=4, help="Parallel worker processes for offline simulation (default: 4)")
     parser.add_argument("--cache-dir", default=None, help="Override OpenF1 benchmark cache directory")
     parser.add_argument(
         "--out-dir",

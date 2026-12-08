@@ -84,10 +84,19 @@ export default function TrackCanvas({ trackPoints, rotation, trackStatus = "gree
     // Scale interpolation duration with speed so dots keep up
     const duration = BASE_INTERP_MS / Math.max(speedRef.current, 0.25);
 
+    // Evict drivers absent from this frame (e.g. pit-in / retired) so when they
+    // later reappear at pit exit they snap cleanly instead of flying across the infield.
+    const activeAbbrs = new Set(drivers.map((d) => d.abbr));
+    for (const key of Array.from(posRef.current.keys())) {
+      if (!activeAbbrs.has(key)) {
+        posRef.current.delete(key);
+      }
+    }
+
     for (const drv of drivers) {
       const entry = posRef.current.get(drv.abbr);
       if (!entry) {
-        // First time seeing driver - snap to position
+        // First time seeing driver (or reappearing after pit exit) - snap to position
         posRef.current.set(drv.abbr, {
           prevX: drv.x, prevY: drv.y,
           targetX: drv.x, targetY: drv.y,
@@ -98,8 +107,17 @@ export default function TrackCanvas({ trackPoints, rotation, trackStatus = "gree
         // Start new interpolation from current visual position
         const elapsed = now - entry.startTime;
         const t = Math.min(elapsed / entry.duration, 1);
-        entry.prevX = entry.prevX + (entry.targetX - entry.prevX) * t;
-        entry.prevY = entry.prevY + (entry.targetY - entry.prevY) * t;
+        const curX = entry.prevX + (entry.targetX - entry.prevX) * t;
+        const curY = entry.prevY + (entry.targetY - entry.prevY) * t;
+        // Snap rather than flying straight across the infield on large discontinuities
+        const jumpDist = Math.hypot(drv.x - curX, drv.y - curY);
+        if (jumpDist > 0.12) {
+          entry.prevX = drv.x;
+          entry.prevY = drv.y;
+        } else {
+          entry.prevX = curX;
+          entry.prevY = curY;
+        }
         entry.targetX = drv.x;
         entry.targetY = drv.y;
         entry.startTime = now;

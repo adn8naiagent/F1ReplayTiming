@@ -36,8 +36,9 @@ logger = logging.getLogger(__name__)
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CACHE_DIR = BACKEND_DIR / "data" / "benchmark_cache"
 
-# Diverse 8-track Qualifying subset (street, high-speed, high-downforce, short/long)
+# Diverse Qualifying subset (street, high-speed, high-downforce, short/long)
 DEFAULT_QUALI_SLUGS: tuple[str, ...] = (
+    "melbourne",
     "monaco",
     "monza",
     "spa-francorchamps",
@@ -47,6 +48,23 @@ DEFAULT_QUALI_SLUGS: tuple[str, ...] = (
     "baku",
     "spielberg",
 )
+
+# All 6 2025 Sprint / Sprint Qualifying weekends
+DEFAULT_SPRINT_SLUGS: tuple[str, ...] = (
+    "shanghai",
+    "miami-gardens",
+    "spa-francorchamps",
+    "austin",
+    "sao-paulo",
+    "lusail",
+)
+
+SESSION_NAME_MAP: dict[str, str] = {
+    "R": "Race",
+    "Q": "Qualifying",
+    "S": "Sprint",
+    "SQ": "Sprint Qualifying",
+}
 
 # Contrasting circuits to run for full race distance (complete-race validation)
 DEFAULT_FULL_RACE_SLUGS: tuple[str, ...] = (
@@ -234,24 +252,27 @@ def _pick_session_by_name(sessions: list[dict[str, Any]], session_name: str) -> 
     return None
 
 
-def _pick_prior_profile_session(
+def _iter_prior_profile_sessions(
     client: OpenF1Client,
     track: dict[str, Any],
     target_session: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Pick a completed historical session strictly earlier than target_session."""
+) -> list[dict[str, Any]]:
+    """Return completed historical sessions strictly earlier than target_session,
+    ordered by preference so callers can fall back if one lacks /laps or /location."""
     target_start = _parse_iso(target_session.get("date_start"))
     target_key = target_session.get("session_key")
     year = int(track["year"])
 
-    # Prefer same-year Qualifying for a Race (strictly earlier in the weekend),
-    # otherwise fall back to previous year's Qualifying / Race.
+    # Prefer same-year Qualifying/Practice strictly earlier in the weekend,
+    # otherwise fall back to previous years' Qualifying / Race.
     search_order: list[tuple[int, tuple[str, ...]]] = [
-        (year, ("Qualifying", "Sprint Qualifying", "Practice 3", "Practice 2")),
-        (year - 1, ("Qualifying", "Race", "Sprint Qualifying")),
+        (year, ("Qualifying", "Sprint Qualifying", "Practice 3", "Practice 2", "Practice 1")),
+        (year - 1, ("Qualifying", "Race", "Sprint Qualifying", "Practice 3")),
         (year - 2, ("Qualifying", "Race")),
     ]
 
+    candidates: list[dict[str, Any]] = []
+    seen_keys: set[Any] = set()
     for yr, names in search_order:
         if yr < 2023:
             continue
@@ -260,15 +281,27 @@ def _pick_prior_profile_session(
             continue
         for wanted in names:
             for s in sessions:
-                if s.get("session_key") == target_key:
+                skey = s.get("session_key")
+                if skey == target_key or skey in seen_keys:
                     continue
                 if str(s.get("session_name") or "").strip().lower() != wanted.lower():
                     continue
                 end_dt = _parse_iso(s.get("date_end"))
                 if target_start is not None and end_dt is not None and end_dt >= target_start:
                     continue
-                return s
-    return None
+                seen_keys.add(skey)
+                candidates.append(s)
+    return candidates
+
+
+def _pick_prior_profile_session(
+    client: OpenF1Client,
+    track: dict[str, Any],
+    target_session: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Pick the single highest-priority completed historical session strictly earlier than target_session."""
+    cands = _iter_prior_profile_sessions(client, track, target_session)
+    return cands[0] if cands else None
 
 
 def _build_prior_profile(
@@ -329,11 +362,11 @@ def _select_time_windows(
     if active_end <= active_start:
         active_end = session_end
 
-    if session_name.lower() == "race":
-        if full_race:
+    if session_name.lower() in ("race", "sprint"):
+        if full_race or session_name.lower() == "sprint":
             return [
                 {
-                    "name": "full_race",
+                    "name": "full_sprint" if session_name.lower() == "sprint" else "full_race",
                     "start": (active_start - timedelta(seconds=10)).isoformat(),
                     "end": (active_end + timedelta(seconds=15)).isoformat(),
                 }
@@ -465,7 +498,7 @@ def ensure_session_cached(
         logger.warning("Offline mode: cache missing for %s %d %s (%s)", slug, year, session_code, sdir)
         return None
 
-    session_name = "Race" if session_code == "R" else "Qualifying"
+    session_name = SESSION_NAME_MAP.get(session_code, "Qualifying")
     owns_client = client is None
     if client is None:
         client = OpenF1Client()
@@ -490,14 +523,19 @@ def ensure_session_cached(
             track["event_name"], year, session_name, skey, full_race,
         )
 
-        # 1. Build prior-session estimator profile (zero leakage)
-        prior_session = _pick_prior_profile_session(client, track, target)
-        if not prior_session:
+        # 1. Build prior-session estimator profile (zero leakage), falling back across
+        # eligible prior sessions if the top candidate lacks /laps or /location (e.g. Baku 2025 Q).
+        prior_candidates = _iter_prior_profile_sessions(client, track, target)
+        if not prior_candidates:
             logger.warning("No prior historical session found for profile of %s", track["event_name"])
             return None
-        profile = _build_prior_profile(client, prior_session, circuit_name=track["event_name"])
+        profile = None
+        for prior_session in prior_candidates:
+            profile = _build_prior_profile(client, prior_session, circuit_name=track["event_name"])
+            if profile is not None:
+                break
         if not profile:
-            logger.warning("Failed to build prior profile for %s", track["event_name"])
+            logger.warning("Failed to build prior profile for %s from %d candidates", track["event_name"], len(prior_candidates))
             return None
 
         # 2. Target session timing & metadata endpoints
@@ -508,7 +546,7 @@ def ensure_session_cached(
         pit_rows = client.get_json("/pit", {"session_key": skey})
         rc_rows = client.get_json("/race_control", {"session_key": skey})
         pos_rows = client.get_json("/position", {"session_key": skey})
-        intervals = client.get_json("/intervals", {"session_key": skey}) if session_code == "R" else []
+        intervals = client.get_json("/intervals", {"session_key": skey}) if session_code in ("R", "S") else []
 
         # 3. Select & fetch /v1/location windows
         windows = _select_time_windows(

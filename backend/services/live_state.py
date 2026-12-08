@@ -35,12 +35,17 @@ def _parse_gap_seconds(gap: str | None) -> float | None:
     non-numeric gaps (leader, lapped, etc.)."""
     if not gap:
         return None
-    if gap.startswith("LAP "):
+    s = gap.strip()
+    if not s or s.startswith("LAP "):
         return None
-    m = re.match(r"^\+?([\d.]+)$", gap)
+    m = re.match(r"^\+?([\d.]+)$", s)
     if m:
-        return float(m.group(1))
-    m = re.match(r"^(\d+)\s*L(?:ap)?", gap)
+        try:
+            val = float(m.group(1))
+            return val if math.isfinite(val) else None
+        except ValueError:
+            return None
+    m = re.match(r"^(\d+)\s*L(?:ap)?", s)
     if m:
         return None
     return None
@@ -135,6 +140,7 @@ class _DriverState:
         "_s3_complete_time",
         "_sector_times",
         "_mini",
+        "_last_est_lap_ts",
     )
 
     def __init__(self, racing_number: str) -> None:
@@ -188,6 +194,7 @@ class _DriverState:
         self._mini: dict[tuple[int, int], int] = {}  # (sector, segment) -> mini-sector status
         self._stint_count: int = 0
         self._laps_completed: int | None = None
+        self._last_est_lap_ts: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -309,6 +316,7 @@ class LiveStateManager:
         self._clock_update_time: float = 0.0  # monotonic time when clock was last set
         self._last_timestamp: float = 0.0
         self._last_msg_mono: float = 0.0
+        self._last_est_ts: float | None = None
         self._seen_topics: set[str] = set()
 
         # Race control messages (most recent first, capped at 50)
@@ -364,6 +372,11 @@ class LiveStateManager:
                 is_race=session_type in ("R", "S"),
                 estimator_profile=estimator_profile,
             )
+            # Seed _mini_counts from cached circuit profile so Lap 1 mini-sectors
+            # don't divide by growing counts (1/1 -> end of sector).
+            prof_mc = (estimator_profile or {}).get("mini_counts")
+            if isinstance(prof_mc, list) and len(prof_mc) == 3 and all(isinstance(c, int) and c >= 3 for c in prof_mc):
+                self._mini_counts = list(prof_mc)
 
     # ------------------------------------------------------------------
     # Driver helpers
@@ -462,13 +475,23 @@ class LiveStateManager:
                 val = updates["GapToLeader"]
                 if isinstance(val, dict):
                     val = val.get("Value", "")
-                drv.gap = val if val else drv.gap
+                if val == "" and drv.position == 1:
+                    drv.gap = ""
+                elif val:
+                    drv.gap = val
 
             if "IntervalToPositionAhead" in updates:
                 ival = updates["IntervalToPositionAhead"]
                 if isinstance(ival, dict):
                     ival = ival.get("Value", "")
-                drv.interval = ival if ival else drv.interval
+                if ival == "" and drv.position == 1:
+                    drv.interval = ""
+                elif ival:
+                    drv.interval = ival
+
+            if drv.position == 1:
+                drv.gap = ""
+                drv.interval = ""
 
             # BestLapTime — store as best_lap_time for practice/qualifying
             if "BestLapTime" in updates:
@@ -494,7 +517,13 @@ class LiveStateManager:
                 drv.last_lap = last if last["time"] else None
                 if "Value" in llt:
                     self.laps.lap_time(str(number), llt["Value"], _ts)
-                    if self._estimator is not None and not snapshot and llt["Value"]:
+                    if (
+                        self._estimator is not None
+                        and not snapshot
+                        and llt["Value"]
+                        and (drv._last_est_lap_ts is None or (_ts - drv._last_est_lap_ts) > 15.0)
+                    ):
+                        drv._last_est_lap_ts = _ts
                         self._estimator.on_lap_completed(
                             str(number), _parse_lap_seconds(llt["Value"]), _ts
                         )
@@ -518,7 +547,12 @@ class LiveStateManager:
                             and laps_done > drv._laps_completed
                             and not drv.in_pit):
                         drv.out_lap = False
-                        if self._estimator is not None and not snapshot:
+                        if (
+                            self._estimator is not None
+                            and not snapshot
+                            and (drv._last_est_lap_ts is None or (_ts - drv._last_est_lap_ts) > 15.0)
+                        ):
+                            drv._last_est_lap_ts = _ts
                             last_t = _parse_lap_seconds((drv.last_lap or {}).get("time"))
                             self._estimator.on_lap_completed(str(number), last_t, _ts)
                     drv._laps_completed = laps_done
@@ -564,6 +598,7 @@ class LiveStateManager:
                         drv.position,
                         _parse_gap_seconds(drv.gap),
                         interval_s=_parse_gap_seconds(drv.interval),
+                        ts=_ts,
                     )
 
             # Sectors (qualifying sector indicators)
@@ -581,9 +616,12 @@ class LiveStateManager:
                                 sec_val = str(sec["Value"])
                                 self.laps.sector(str(number), sec_idx, sec_val, _ts)
                                 if self._estimator is not None and not snapshot:
-                                    self._estimator.on_sector_completed(
-                                        str(number), sec_idx, _parse_lap_seconds(sec_val), _ts
-                                    )
+                                    # Avoid firing a duplicate 0.0 anchor for Sector 3 if
+                                    # on_lap_completed already fired for this lap crossing.
+                                    if sec_idx != 2 or drv._last_est_lap_ts is None or (_ts - drv._last_est_lap_ts) > 15.0:
+                                        self._estimator.on_sector_completed(
+                                            str(number), sec_idx, _parse_lap_seconds(sec_val), _ts
+                                        )
                             except (TypeError, ValueError):
                                 pass
 
@@ -1427,13 +1465,21 @@ class LiveStateManager:
         now = time.monotonic()
 
         position_source: str | None = None
-        if self._pos_newest is not None:
+        gps_fresh = self._pos_newest is not None and (now - self._pos_newest_at) <= 10.0
+        if gps_fresh:
             self._apply_smoothed_positions()
             position_source = "gps"
             for drv in self._drivers.values():
                 drv.position_stale = False
         elif self._estimator is not None and self._last_msg_mono > 0:
-            est_ts = self._last_timestamp + (now - self._last_msg_mono) * self._clock_rate
+            raw_est_ts = self._last_timestamp + (now - self._last_msg_mono) * self._clock_rate
+            # Enforce monotonic estimator clock so network jitter / clock_rate > 1
+            # step-backs never freeze cars.
+            if self._last_est_ts is not None and raw_est_ts < self._last_est_ts:
+                est_ts = self._last_est_ts
+            else:
+                est_ts = raw_est_ts
+                self._last_est_ts = est_ts
             estimated = self._estimator.estimate(est_ts)
             for rn, pos in estimated.items():
                 drv = self._drivers.get(rn)

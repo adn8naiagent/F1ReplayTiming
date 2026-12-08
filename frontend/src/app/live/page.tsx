@@ -198,7 +198,7 @@ function LiveTiming() {
   );
 
   const { data: trackData, loading: trackLoading, error: trackError } = useApi<TrackData>(
-    `/api/sessions/${year}/${round}/track?type=${sessionType}`,
+    `/api/sessions/${year}/${round}/track?type=${sessionType}&live=true`,
   );
 
   // F1 TV broadcast (Pro or Premium): its live stream runs behind the
