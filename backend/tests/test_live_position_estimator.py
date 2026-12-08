@@ -421,3 +421,38 @@ def test_openf1_country_disambiguation_and_exact_sf_endpoints():
     # Track point 0 must sit right at angle 0 (cos=1, sin=0 -> max x, mid y)
     p0 = prof["track_points"][0]
     assert p0["x"] > 0.90 and abs(p0["y"] - 0.5) < 0.02
+
+
+def test_lap1_standing_start_pace_and_multi_lap_merge():
+    """Verify Lap-1 standing-start launch pace is slower than flying laps and multi-lap merge averages LUTs."""
+    from services.openf1_track import merge_lap_profiles
+
+    est = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 100.0}, anchor_latency_s=0.0)
+    est.on_grid_position("1", 1)
+    est.on_mini_sector("1", sector_idx=0, seg_idx=0, mini_counts=[8, 8, 8], ts=0.0)
+    d0 = est.estimate(0.0)["1"].relative_distance
+    for t in np.arange(0.5, 10.5, 0.5):
+        d_lap1 = est.estimate(float(t))["1"].relative_distance
+    # Over 10s on Lap-1 launch (~1.12x pace), car advances < 0.095 instead of flying 0.10
+    assert _wrap_signed(d_lap1 - d0) < 0.095
+
+    # Multi-lap profile merge takes pointwise median of time_to_dist and ref_lap_time
+    p1 = {
+        "track_points": _circle_track(360),
+        "rotation": 90.0,
+        "estimator_profile": {"ref_lap_time": 80.0, "sector_time_fracs": [0.30, 0.65], "time_to_dist": np.linspace(0, 1, 21).tolist()},
+    }
+    p2 = {
+        "track_points": _circle_track(360),
+        "rotation": 90.0,
+        "estimator_profile": {"ref_lap_time": 82.0, "sector_time_fracs": [0.32, 0.67], "time_to_dist": (np.linspace(0, 1, 21) ** 1.1).tolist()},
+    }
+    p3 = {
+        "track_points": _circle_track(360),
+        "rotation": 90.0,
+        "estimator_profile": {"ref_lap_time": 84.0, "sector_time_fracs": [0.34, 0.69], "time_to_dist": (np.linspace(0, 1, 21) ** 1.2).tolist()},
+    }
+    merged = merge_lap_profiles([p1, p2, p3])
+    assert merged["estimator_profile"]["ref_lap_time"] == pytest.approx(82.0)
+    assert merged["estimator_profile"]["sector_time_fracs"] == [0.32, 0.67]
+    assert merged["rotation"] == 90.0

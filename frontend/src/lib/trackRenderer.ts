@@ -41,6 +41,7 @@ export interface DriverMarker {
   y: number;
   color: string;
   position: number | null;
+  relative_distance?: number;
   stale?: boolean;
 }
 

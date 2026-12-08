@@ -368,6 +368,7 @@ function LiveTiming() {
     y: d.y,
     color: d.color,
     position: d.position,
+    relative_distance: d.relative_distance,
     stale: d.position_stale,
   }));
   // Sector overlay, as in replays: the focused driver's live sector colours

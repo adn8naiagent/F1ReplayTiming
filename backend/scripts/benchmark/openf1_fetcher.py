@@ -25,10 +25,12 @@ import httpx
 
 from services.openf1_track import (
     OPENF1_BASE_URL,
+    _filter_sessions_by_location,
     _parse_iso,
     _pick_clean_lap,
     _slugify,
     build_profile_from_lap,
+    format_openf1_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -97,18 +99,7 @@ class OpenF1Client:
         self.close()
 
     def get_json(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        from urllib.parse import quote
-
-        # OpenF1 requires literal comparison operators (`date>=`, `date<=`, `date<`)
-        # rather than URL-encoded `date%3E%3D=` that httpx emits for dict params.
-        parts: list[str] = []
-        for k, v in params.items():
-            if k.startswith("date") and any(op in k for op in (">=", "<=", ">", "<")):
-                val_str = str(v).replace("+00:00", "")
-                parts.append(f"{k}{val_str}")
-            else:
-                parts.append(f"{quote(str(k), safe='')}={quote(str(v), safe=':-T.')}")
-        url = f"{path}?{'&'.join(parts)}" if parts else path
+        url = format_openf1_url(path, params)
 
         backoff = 1.5
         for attempt in range(1, _MAX_RETRIES + 1):
@@ -232,13 +223,7 @@ def _find_sessions(
             # If we fell back to country_name (e.g. Italy/USA have multiple races),
             # filter down to the matching location/circuit if possible.
             if key == "country_name" and location:
-                loc_slug = _slugify(location)
-                matched = [
-                    r for r in rows
-                    if loc_slug in _slugify(str(r.get("location") or ""))
-                    or _slugify(str(r.get("location") or "")) in loc_slug
-                    or loc_slug in _slugify(str(r.get("circuit_short_name") or ""))
-                ]
+                matched = _filter_sessions_by_location(rows, location)
                 if matched:
                     return matched
             return rows

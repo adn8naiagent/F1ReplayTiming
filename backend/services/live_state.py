@@ -1045,8 +1045,13 @@ class LiveStateManager:
         dy = track[:, 1] - y
         dist_sq = dx * dx + dy * dy
         nearest_idx = int(np.argmin(dist_sq))
+        rel_dist = (
+            float(self._track_frac[nearest_idx])
+            if self._track_frac is not None and nearest_idx < len(self._track_frac)
+            else nearest_idx / len(track)
+        )
         return (
-            nearest_idx / len(track),
+            rel_dist,
             float(track[nearest_idx, 0]),
             float(track[nearest_idx, 1]),
         )
@@ -1065,6 +1070,8 @@ class LiveStateManager:
             if "GridPos" in updates:
                 try:
                     drv.grid_position = int(updates["GridPos"])
+                    if self._estimator is not None and drv.grid_position > 0:
+                        self._estimator.on_grid_position(str(number), drv.grid_position)
                 except (ValueError, TypeError):
                     pass
 

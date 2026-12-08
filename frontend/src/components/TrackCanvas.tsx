@@ -36,8 +36,45 @@ interface PosEntry {
   prevY: number;
   targetX: number;
   targetY: number;
+  prevD?: number;
+  targetD?: number;
   startTime: number;
   duration: number;
+}
+
+function buildClosedArcFractions(points: TrackPoint[]): number[] {
+  const n = points.length;
+  if (n < 2) return [];
+  const cum = new Array<number>(n + 1);
+  cum[0] = 0;
+  for (let i = 0; i < n; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % n];
+    cum[i + 1] = cum[i] + Math.hypot(b.x - a.x, b.y - a.y);
+  }
+  const total = cum[n];
+  if (total <= 1e-9) return [];
+  for (let i = 0; i <= n; i++) cum[i] /= total;
+  return cum;
+}
+
+function sampleTrackAtDistance(points: TrackPoint[], fracs: number[], d: number): { x: number; y: number } {
+  const n = points.length;
+  const wrapped = ((d % 1) + 1) % 1;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (fracs[mid] <= wrapped) lo = mid;
+    else hi = mid - 1;
+  }
+  const f0 = fracs[lo];
+  const f1 = fracs[lo + 1];
+  const span = f1 - f0;
+  const u = span > 1e-9 ? (wrapped - f0) / span : 0;
+  const a = points[lo];
+  const b = points[(lo + 1) % n];
+  return { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u };
 }
 
 function getCanvasWindow(canvas: HTMLCanvasElement | null): Window {
@@ -51,6 +88,7 @@ export default function TrackCanvas({ trackPoints, rotation, trackStatus = "gree
   const sizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
 
   const posRef = useRef<Map<string, PosEntry>>(new Map());
+  const trackFracsRef = useRef<number[]>([]);
   const driversRef = useRef<DriverMarker[]>([]);
   const trackStatusRef = useRef(trackStatus);
   trackStatusRef.current = trackStatus;
@@ -77,6 +115,11 @@ export default function TrackCanvas({ trackPoints, rotation, trackStatus = "gree
   const showElevationRef = useRef(showElevation);
   showElevationRef.current = showElevation;
 
+  // Precompute closed-loop arc-length fractions when track outline changes
+  useEffect(() => {
+    trackFracsRef.current = buildClosedArcFractions(trackPoints);
+  }, [trackPoints]);
+
   // Update targets when drivers prop changes
   useEffect(() => {
     driversRef.current = drivers;
@@ -95,11 +138,14 @@ export default function TrackCanvas({ trackPoints, rotation, trackStatus = "gree
 
     for (const drv of drivers) {
       const entry = posRef.current.get(drv.abbr);
+      const hasD = typeof drv.relative_distance === "number" && Number.isFinite(drv.relative_distance);
       if (!entry) {
         // First time seeing driver (or reappearing after pit exit) - snap to position
         posRef.current.set(drv.abbr, {
           prevX: drv.x, prevY: drv.y,
           targetX: drv.x, targetY: drv.y,
+          prevD: hasD ? drv.relative_distance : undefined,
+          targetD: hasD ? drv.relative_distance : undefined,
           startTime: now,
           duration,
         });
@@ -117,6 +163,21 @@ export default function TrackCanvas({ trackPoints, rotation, trackStatus = "gree
         } else {
           entry.prevX = curX;
           entry.prevY = curY;
+        }
+        if (hasD) {
+          const nextD = drv.relative_distance as number;
+          if (typeof entry.prevD === "number" && typeof entry.targetD === "number") {
+            const prevDelta = ((entry.targetD - entry.prevD) % 1 + 1) % 1;
+            const curD = prevDelta <= 0.12 ? (entry.prevD + prevDelta * t) % 1 : entry.targetD;
+            const nextDelta = ((nextD - curD) % 1 + 1) % 1;
+            entry.prevD = nextDelta <= 0.12 ? curD : nextD;
+          } else {
+            entry.prevD = nextD;
+          }
+          entry.targetD = nextD;
+        } else {
+          entry.prevD = undefined;
+          entry.targetD = undefined;
         }
         entry.targetX = drv.x;
         entry.targetY = drv.y;
@@ -166,12 +227,28 @@ export default function TrackCanvas({ trackPoints, rotation, trackStatus = "gree
 
       const now = performance.now();
       const curr = driversRef.current;
+      const fracs = trackFracsRef.current;
       const interpolated: DriverMarker[] = curr.map((drv) => {
         const entry = posRef.current.get(drv.abbr);
         if (!entry) return drv;
 
         const elapsed = now - entry.startTime;
         const t = Math.min(elapsed / entry.duration, 1);
+
+        // Interpolate along the track spline when relative_distance is available
+        // so cars stay glued to tight corners and hairpins instead of cutting chords.
+        if (
+          fracs.length > 0 &&
+          typeof entry.prevD === "number" &&
+          typeof entry.targetD === "number"
+        ) {
+          const delta = ((entry.targetD - entry.prevD) % 1 + 1) % 1;
+          if (delta <= 0.12) {
+            const pt = sampleTrackAtDistance(trackPoints, fracs, (entry.prevD + delta * t) % 1);
+            return { ...drv, x: pt.x, y: pt.y };
+          }
+        }
+
         const x = entry.prevX + (entry.targetX - entry.prevX) * t;
         const y = entry.prevY + (entry.targetY - entry.prevY) * t;
 

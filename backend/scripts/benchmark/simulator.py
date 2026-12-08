@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from services.live_position_estimator import LivePositionEstimator, _wrap_signed
+from services.live_position_estimator import LivePositionEstimator, _wrap_signed, compute_closed_arc_length
 from services.openf1_track import _parse_iso
 
 
@@ -114,11 +114,7 @@ def compute_track_geometry(profile: dict[str, Any]) -> tuple[np.ndarray, np.ndar
     """Return ``(closed_xy, closed_frac, track_length_m)`` from a circuit profile."""
     pts = profile.get("track_points") or []
     xy = np.array([[p["x"], p["y"]] for p in pts], dtype=np.float64)
-    closed = np.vstack([xy, xy[0:1]])
-    segs = np.hypot(np.diff(closed[:, 0]), np.diff(closed[:, 1]))
-    cum = np.concatenate(([0.0], np.cumsum(segs)))
-    total_norm = float(cum[-1])
-    closed_frac = cum / total_norm if total_norm > 1e-9 else np.linspace(0.0, 1.0, len(closed))
+    closed, closed_frac, total_norm = compute_closed_arc_length(xy)
 
     # OpenF1 raw coordinates are in decimeters (10 units = 1 meter)
     scale = float((profile.get("norm") or {}).get("scale") or 10000.0)

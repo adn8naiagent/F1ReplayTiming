@@ -49,6 +49,79 @@ _SLUG_ALIASES: dict[str, str] = {
     "yas-marina": "yas-island",
 }
 
+# Standard FIA/FastF1 track map rotations (degrees) so OpenF1 outlines render upright
+_CIRCUIT_ROTATIONS: dict[str, float] = {
+    "melbourne": 173.0,
+    "shanghai": 0.0,
+    "suzuka": 177.0,
+    "sakhir": 0.0,
+    "jeddah": 162.0,
+    "miami-gardens": 359.0,
+    "imola": 135.0,
+    "monaco": 291.0,
+    "barcelona": 122.0,
+    "montreal": 203.0,
+    "spielberg": 0.0,
+    "silverstone": 94.0,
+    "spa-francorchamps": 211.0,
+    "budapest": 265.0,
+    "zandvoort": 70.0,
+    "monza": 90.0,
+    "baku": 180.0,
+    "marina-bay": 0.0,
+    "austin": 176.0,
+    "mexico-city": 0.0,
+    "sao-paulo": 0.0,
+    "las-vegas": 0.0,
+    "lusail": 0.0,
+    "yas-island": 265.0,
+    "madrid": 0.0,
+}
+
+# Empirical per-circuit pit-exit distances (fraction of lap, calibrated from 2025/2026 OpenF1 races)
+_CIRCUIT_PIT_EXIT_DIST: dict[str, float] = {
+    "melbourne": 0.090,
+    "shanghai": 0.058,
+    "suzuka": 0.058,
+    "sakhir": 0.064,
+    "jeddah": 0.029,
+    "miami-gardens": 0.041,
+    "imola": 0.083,
+    "monaco": 0.055,
+    "barcelona": 0.056,
+    "montreal": 0.124,
+    "spielberg": 0.062,
+    "silverstone": 0.057,
+    "spa-francorchamps": 0.041,
+    "budapest": 0.064,
+    "zandvoort": 0.046,
+    "monza": 0.051,
+    "baku": 0.042,
+    "marina-bay": 0.049,
+    "austin": 0.063,
+    "mexico-city": 0.069,
+    "sao-paulo": 0.073,
+    "las-vegas": 0.041,
+    "lusail": 0.071,
+    "yas-island": 0.059,
+    "madrid": 0.107,
+}
+
+
+def format_openf1_url(path: str, params: dict[str, Any]) -> str:
+    """Build an OpenF1 query URL preserving literal date comparison operators
+    (``date>=``, ``date<=``, ``date<``) instead of URL-encoding them."""
+    from urllib.parse import quote
+
+    parts: list[str] = []
+    for k, v in params.items():
+        if k.startswith("date") and any(op in k for op in (">=", "<=", ">", "<")):
+            val_str = str(v).replace("+00:00", "")
+            parts.append(f"{k}{val_str}")
+        else:
+            parts.append(f"{quote(str(k), safe='')}={quote(str(v), safe=':-T.')}")
+    return f"{path}?{'&'.join(parts)}" if parts else path
+
 
 def _slugify(value: str) -> str:
     norm = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
@@ -135,6 +208,7 @@ def build_profile_from_lap(
     num_track_points: int = 360,
     lut_size: int = 201,
     mini_counts: list[int] | None = None,
+    circuit_slug: str | None = None,
 ) -> dict[str, Any] | None:
     """Build a ``track.json``-compatible dict + ``estimator_profile`` from one
     clean historical OpenF1 lap.
@@ -256,12 +330,16 @@ def build_profile_from_lap(
     s1_d = float(np.interp(s1_t, tau_grid, d_lut))
     s2_d = float(np.interp(s2_t, tau_grid, d_lut))
 
+    slug = _slugify(circuit_slug or circuit_name)
+    pit_exit_dist = _CIRCUIT_PIT_EXIT_DIST.get(slug, 0.055)
+    rotation = _CIRCUIT_ROTATIONS.get(slug, 0.0)
+
     est_profile: dict[str, Any] = {
         "ref_lap_time": round(float(lap_duration), 3),
         "sector_time_fracs": [round(s1_t, 4), round(s2_t, 4)],
         "sector_dist_fracs": [round(s1_d, 4), round(s2_d, 4)],
         "time_to_dist": [round(float(v), 5) for v in d_lut],
-        "pit_exit_dist": 0.055,
+        "pit_exit_dist": round(pit_exit_dist, 4),
     }
     if mini_counts and len(mini_counts) == 3 and all(c >= 3 for c in mini_counts):
         est_profile["mini_counts"] = [int(c) for c in mini_counts]
@@ -273,7 +351,7 @@ def build_profile_from_lap(
             "y_min": round(y_min, 3),
             "scale": round(scale, 3),
         },
-        "rotation": 0.0,
+        "rotation": rotation,
         "circuit_name": circuit_name,
         "source": "openf1",
         "sector_boundaries": {
@@ -283,6 +361,82 @@ def build_profile_from_lap(
         },
         "estimator_profile": est_profile,
     }
+
+
+def _pick_clean_laps(laps: list[dict[str, Any]], count: int = 3) -> list[dict[str, Any]]:
+    """Select up to ``count`` clean representative flying laps (around 5th–20th percentile)."""
+    candidates: list[dict[str, Any]] = []
+    for lap in laps:
+        if not isinstance(lap, dict) or lap.get("is_pit_out_lap"):
+            continue
+        dur = lap.get("lap_duration")
+        s1 = lap.get("duration_sector_1")
+        s2 = lap.get("duration_sector_2")
+        s3 = lap.get("duration_sector_3")
+        start = _parse_iso(lap.get("date_start"))
+        if (
+            start is None
+            or not isinstance(dur, (int, float))
+            or not (45.0 <= dur <= 160.0)
+            or not isinstance(s1, (int, float))
+            or not isinstance(s2, (int, float))
+            or not isinstance(s3, (int, float))
+        ):
+            continue
+        candidates.append(lap)
+    if not candidates:
+        return []
+    candidates.sort(key=lambda l: float(l["lap_duration"]))
+    n = len(candidates)
+    start_idx = min(n - 1, max(0, n // 20))
+    step = max(1, n // 20)
+    picked: list[dict[str, Any]] = []
+    seen_drivers: set[Any] = set()
+    for idx in range(start_idx, n, step):
+        dn = candidates[idx].get("driver_number")
+        if dn in seen_drivers and len(candidates) > count * 2:
+            continue
+        seen_drivers.add(dn)
+        picked.append(candidates[idx])
+        if len(picked) >= count:
+            break
+    return picked or [candidates[start_idx]]
+
+
+def merge_lap_profiles(profiles: list[dict[str, Any]]) -> dict[str, Any]:
+    """Combine multiple clean single-lap profiles by taking the pointwise median
+    ``time_to_dist`` LUT, sector splits, and reference lap time (reduces single-lap noise)."""
+    if len(profiles) == 1:
+        return profiles[0]
+    base = dict(profiles[0])
+    eps = [p["estimator_profile"] for p in profiles if isinstance(p.get("estimator_profile"), dict)]
+    luts = np.array([ep["time_to_dist"] for ep in eps], dtype=np.float64)
+    med_lut = np.maximum.accumulate(np.clip(np.median(luts, axis=0), 0.0, 1.0))
+    med_lut[0] = 0.0
+    med_lut[-1] = 1.0
+    tau_grid = np.linspace(0.0, 1.0, len(med_lut))
+    s1_t = float(np.median([ep["sector_time_fracs"][0] for ep in eps]))
+    s2_t = float(np.median([ep["sector_time_fracs"][1] for ep in eps]))
+    s1_d = float(np.interp(s1_t, tau_grid, med_lut))
+    s2_d = float(np.interp(s2_t, tau_grid, med_lut))
+    ref_lap = float(np.median([ep["ref_lap_time"] for ep in eps]))
+    merged_ep = dict(base["estimator_profile"])
+    merged_ep.update(
+        {
+            "ref_lap_time": round(ref_lap, 3),
+            "sector_time_fracs": [round(s1_t, 4), round(s2_t, 4)],
+            "sector_dist_fracs": [round(s1_d, 4), round(s2_d, 4)],
+            "time_to_dist": [round(float(v), 5) for v in med_lut],
+        }
+    )
+    n_pts = len(base.get("track_points") or []) or 360
+    base["estimator_profile"] = merged_ep
+    base["sector_boundaries"] = {
+        "s1_end": max(1, min(n_pts - 2, round(s1_d * n_pts))),
+        "s2_end": max(2, min(n_pts - 1, round(s2_d * n_pts))),
+        "total": n_pts,
+    }
+    return base
 
 
 def _rank_historical_sessions(sessions: list[dict[str, Any]], now_utc: datetime) -> list[dict[str, Any]]:
@@ -439,42 +593,45 @@ async def fetch_circuit_profile_from_openf1(
             if not isinstance(laps, list) or not laps:
                 continue
 
-            lap = _pick_clean_lap(laps)
-            if not lap:
+            clean_laps = _pick_clean_laps(laps, count=3)
+            if not clean_laps:
                 continue
+            mini_counts = _infer_mini_counts(laps)
+            built_profiles: list[dict[str, Any]] = []
+            for lap in clean_laps:
+                start_dt = _parse_iso(lap["date_start"])
+                driver_num = lap.get("driver_number")
+                if start_dt is None or driver_num is None:
+                    continue
+                fetch_start = start_dt - timedelta(seconds=1.0)
+                fetch_end = start_dt + timedelta(seconds=float(lap["lap_duration"]) + 1.0)
+                loc_url = format_openf1_url(
+                    "/location",
+                    {
+                        "session_key": session_key,
+                        "driver_number": driver_num,
+                        "date>=": fetch_start.isoformat(),
+                        "date<=": fetch_end.isoformat(),
+                    },
+                )
+                loc_resp = await _get_with_retry(client, loc_url)
+                if loc_resp is None or loc_resp.status_code != 200:
+                    continue
+                loc_rows = loc_resp.json()
+                if not isinstance(loc_rows, list) or not loc_rows:
+                    continue
+                prof = build_profile_from_lap(
+                    loc_rows,
+                    lap,
+                    circuit_name=circuit_name,
+                    mini_counts=mini_counts,
+                    circuit_slug=_slugify(location or circuit_name),
+                )
+                if prof is not None:
+                    built_profiles.append(prof)
 
-            start_dt = _parse_iso(lap["date_start"])
-            if start_dt is None:
-                continue
-            # Bracket [start_dt - 1s, start_dt + lap_duration + 1s] so build_profile_from_lap
-            # can linearly interpolate exact S/F endpoints without phase shift or overshoot.
-            fetch_start = start_dt - timedelta(seconds=1.0)
-            fetch_end = start_dt + timedelta(seconds=float(lap["lap_duration"]) + 1.0)
-            driver_num = lap.get("driver_number")
-            if driver_num is None:
-                continue
-
-            start_str = fetch_start.isoformat().replace("+00:00", "")
-            end_str = fetch_end.isoformat().replace("+00:00", "")
-            loc_url = (
-                f"/location?session_key={session_key}&driver_number={driver_num}"
-                f"&date>={start_str}&date<={end_str}"
-            )
-            loc_resp = await _get_with_retry(client, loc_url)
-            if loc_resp is None or loc_resp.status_code != 200:
-                continue
-            loc_rows = loc_resp.json()
-            if not isinstance(loc_rows, list) or not loc_rows:
-                continue
-
-            profile = build_profile_from_lap(
-                loc_rows,
-                lap,
-                circuit_name=circuit_name,
-                mini_counts=_infer_mini_counts(laps),
-            )
-            if profile is not None:
-                return profile
+            if built_profiles:
+                return merge_lap_profiles(built_profiles)
 
         logger.warning("Failed to build OpenF1 profile for %s from %d candidate sessions", circuit_name, len(candidate_sessions))
         return None

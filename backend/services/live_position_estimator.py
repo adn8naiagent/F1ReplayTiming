@@ -30,12 +30,28 @@ _STATUS_PACE: dict[str, float] = {
 _DEFAULT_LAP_TIME_S = 90.0
 _RACE_OUT_LAP_PACE = 1.06
 _QUALI_OUT_LAP_PACE = 1.25
+_LAP1_LAUNCH_PACE = 1.12      # Standing start acceleration (first ~20% of Lap 1)
+_LAP1_PACE = 1.04             # Heavy-fuel / bunched pack rest of Lap 1
 _RED_RETURN_PACE = 1.65
 _RED_ACTIVE_WINDOW_S = 12.0
 _STALE_PACE = 1.35
 _STALE_THRESHOLD_S = 20.0
 _CONVERGENCE_TAU_S = 1.5
 _DEFAULT_ANCHOR_LATENCY_S = 0.45
+
+
+def compute_closed_arc_length(xy: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """Return ``(closed_xy, closed_frac, total_norm_len)`` for a 2D circuit polyline."""
+    arr = np.asarray(xy, dtype=np.float64)
+    if len(arr) < 2:
+        return arr, np.zeros(len(arr), dtype=np.float64), 0.0
+    closed = np.vstack([arr, arr[0:1]])
+    segs = np.hypot(np.diff(closed[:, 0]), np.diff(closed[:, 1]))
+    cum = np.concatenate(([0.0], np.cumsum(segs)))
+    total = float(cum[-1])
+    if total > 1e-9:
+        return closed, cum / total, total
+    return closed, np.linspace(0.0, 1.0, len(closed)), 0.0
 
 
 def _wrap_unit(val: float) -> float:
@@ -79,6 +95,8 @@ class _EstDriver:
     cached_lap_time: float | None = None
     sector_times: dict[int, float] = field(default_factory=dict)
     position: int | None = None
+    grid_pos: int | None = None
+    laps_completed: int = 0
     gap_s: float | None = None
     interval_s: float | None = None
     gap_ts: float | None = None
@@ -108,20 +126,7 @@ class LivePositionEstimator:
         self._anchor_latency_s = max(0.0, float(anchor_latency_s))
 
         # Closed-loop cumulative arc length in [0, 1]
-        if len(self._track_xy) >= 2:
-            closed = np.vstack([self._track_xy, self._track_xy[0:1]])
-            segs = np.hypot(np.diff(closed[:, 0]), np.diff(closed[:, 1]))
-            cum = np.concatenate(([0.0], np.cumsum(segs)))
-            total = float(cum[-1])
-            if total > 1e-9:
-                self._closed_xy = closed
-                self._closed_frac = cum / total
-            else:
-                self._closed_xy = closed
-                self._closed_frac = np.linspace(0.0, 1.0, len(closed))
-        else:
-            self._closed_xy = self._track_xy
-            self._closed_frac = np.zeros(len(self._track_xy), dtype=np.float64)
+        self._closed_xy, self._closed_frac, _ = compute_closed_arc_length(self._track_xy)
 
         # Optional speed-vs-distance LUT from historical circuit profile
         profile = estimator_profile or {}
@@ -248,6 +253,9 @@ class LivePositionEstimator:
         pace = status_pace
         if drv.out_lap:
             pace *= _RACE_OUT_LAP_PACE if self._is_race else _QUALI_OUT_LAP_PACE
+        elif self._is_race and drv.laps_completed == 0 and self._status == "green":
+            # Standing-start acceleration & bunched Lap-1 pack are slower than a flying lap
+            pace *= _LAP1_LAUNCH_PACE if drv.target_tau < 0.22 else _LAP1_PACE
         if not self._is_race:
             # In Qualifying/Practice, adapt immediately to observed inter-loop pace
             # (handles slow cool-down in-laps and prep laps without lagging behind).
@@ -343,6 +351,7 @@ class LivePositionEstimator:
                 self._session_lap_times.append(lap_time_s)
                 self._cached_session_lap_time = _fast_median(self._session_lap_times)
         drv.out_lap = False
+        drv.laps_completed += 1
         if self._is_race:
             drv.live_pace_mult = 1.0
         else:
@@ -473,6 +482,15 @@ class LivePositionEstimator:
             drv.live_pace_mult = _QUALI_OUT_LAP_PACE if not self._is_race else 1.0
             self._set_anchor(drv, self._pit_exit_tau, ts)
 
+    def on_grid_position(self, rn: str, grid_pos: int) -> None:
+        """Record starting grid position (1..20) for Lap-1 standing-start stagger."""
+        if grid_pos < 1:
+            return
+        drv = self._get(rn)
+        drv.grid_pos = grid_pos
+        if drv.position is None:
+            drv.position = grid_pos
+
     def on_gap_update(
         self,
         rn: str,
@@ -589,6 +607,9 @@ class LivePositionEstimator:
                     continue
 
                 if not drv.initialized:
+                    # On Lap 1, stagger cars initialized from gaps/grid slightly behind S/F
+                    if drv.laps_completed == 0 and drv.grid_pos is not None and drv.grid_pos > 1 and drv.gap_s is None:
+                        gap_tau = _wrap_unit(gap_tau - (drv.grid_pos - 1) * 0.0015)
                     drv.on_track = True
                     drv.tau = gap_tau
                     drv.target_tau = gap_tau
