@@ -70,6 +70,14 @@ async def track_geometry(
     from services import f1_account
 
     if openf1_track_fallback_enabled() and (live or not f1_account.is_ready()):
+        if live:
+            from routers.live import _get_benchmark_cache_dir, _load_benchmark_profile
+            bench_dir = _get_benchmark_cache_dir(year, round_num, type)
+            if bench_dir:
+                data = await asyncio.to_thread(_load_benchmark_profile, bench_dir)
+                if data is not None:
+                    set_cache(response, 300)
+                    return data
         data = await openf1_track.get_or_fetch_circuit_profile(year, round_num)
         if data is not None:
             set_cache(response, 300)

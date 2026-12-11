@@ -10,6 +10,8 @@ backend/data/sessions
 backend/data/fastf1-cache
 backend/.fastf1-cache
 backend/data/pit_loss_raw.json
+backend/data/benchmark_cache
+backend/data/benchmark_results
 frontend/node_modules
 frontend/.next
 frontend/out

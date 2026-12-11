@@ -192,8 +192,9 @@ Without an F1 TV sign-in, F1's free live SignalR stream still delivers timing da
 
 - **Circuit outlines & speed profiles:** If no local `track.json` exists for the circuit, the backend fetches a single completed historical flying lap from [OpenF1](https://openf1.org/)'s free unauthenticated historical API (at most once per circuit, cached locally under `circuits/<slug>.json`) to build the track outline, sector boundaries, mini-sector counts, and a speed-vs-distance profile (`time_to_dist`) so cars naturally brake into corners and accelerate on straights.
 - **Timing fusion:** Combines free SignalR anchors (mini-sectors, sector completions, lap crossings, pit-out exits, and live race gaps/intervals) with track-status pace scaling (Green, Yellow, VSC, Safety Car, Red Flag) and strictly non-reversing smoothing.
-- **Transparency & automatic GPS handoff:** An **Estimated positions** badge appears in the bottom-left corner of the track map while estimating, and cars without a recent timing anchor dim subtly to indicate lower confidence. If you sign in with F1 TV and `Position.z` arrives, live GPS takes over immediately.
+- **Transparency & automatic GPS handoff:** An **Estimated positions** badge appears in the bottom-left corner of the track map while estimating, and cars without a recent timing anchor dim subtly to indicate lower confidence (freezing and then hiding if timing stops completely). Active race pit stops remain visible moving through the pit lane. If you sign in with F1 TV and `Position.z` arrives, live GPS takes over immediately.
 - **Configuration:** Enabled by default via `ESTIMATED_LIVE_POSITIONS=true` and `OPENF1_TRACK_FALLBACK=true` in `.env` (either can be disabled independently).
+- **Local testing & GPS comparison:** Open `/live?year=2025&round=4&type=R&speed=1&dev=1` (using a `.jsonStream` recording in `backend/data/live_test/` or a cached OpenF1 benchmark session in `backend/data/benchmark_cache/`) to switch between **GPS** and **Estimated** (`?strip_positions=1`) in the dev toolbar or open both side-by-side.
 
 ### F1 TV account
 

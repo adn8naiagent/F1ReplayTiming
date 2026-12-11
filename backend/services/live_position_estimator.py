@@ -36,6 +36,10 @@ _RED_RETURN_PACE = 1.65
 _RED_ACTIVE_WINDOW_S = 12.0
 _STALE_PACE = 1.35
 _STALE_THRESHOLD_S = 20.0
+_STOPPED_EXTRA_S = 20.0
+_PIT_LANE_NOMINAL_S = 22.0
+_PIT_LANE_MAX_S = 60.0
+_PIT_ENTRY_DIST = 0.975
 _CONVERGENCE_TAU_S = 1.5
 _DEFAULT_ANCHOR_LATENCY_S = 0.45
 
@@ -101,6 +105,7 @@ class _EstDriver:
     interval_s: float | None = None
     gap_ts: float | None = None
     in_pit: bool = False
+    pit_enter_ts: float | None = None
     out_lap: bool = False
     retired: bool = False
     knocked_out: bool = False
@@ -187,6 +192,7 @@ class LivePositionEstimator:
             else 0.055
         )
         self._pit_exit_tau: float = self._dist_to_tau(pit_exit_d)
+        self._pit_entry_tau: float = self._dist_to_tau(_PIT_ENTRY_DIST)
 
         # Precompute a uniform-tau (x, y, dist) LUT so _tau_to_xy() is O(1) pure Python
         # with zero per-car NumPy dispatch overhead on Raspberry Pi.
@@ -218,6 +224,8 @@ class LivePositionEstimator:
         self._status: str = "green"
         self._red_since_ts: float | None = None
         self._red_ended_ts: float | None = None
+        self._race_started_ts: float | None = None
+        self._has_mini_sectors: bool = False
         self._drivers: dict[str, _EstDriver] = {}
         self._last_estimate_ts: float | None = None
 
@@ -263,6 +271,66 @@ class LivePositionEstimator:
             if stale:
                 pace *= _STALE_PACE
         return pace
+
+    def _stale_threshold_s(self, drv: _EstDriver, status_pace: float) -> float:
+        """Seconds without a timing anchor before a car is marked stale (dimmed)."""
+        pace_scale = max(1.0, status_pace)
+        if self._is_race and not self._has_mini_sectors:
+            # Without mini-sectors (e.g. sector-only feeds), a single sector can take
+            # 35–48% of a lap; don't dim healthy cars mid-sector.
+            return max(_STALE_THRESHOLD_S, 0.55 * self._driver_lap_time(drv)) * pace_scale
+        return _STALE_THRESHOLD_S * pace_scale
+
+    def _stopped_threshold_s(self, drv: _EstDriver, status_pace: float) -> float:
+        """Seconds without an anchor before a car is treated as stopped (frozen)."""
+        if self._is_race and not self._has_mini_sectors:
+            return max(115.0, 1.15 * self._driver_lap_time(drv)) * max(1.0, status_pace)
+        return self._stale_threshold_s(drv, status_pace) + _STOPPED_EXTRA_S
+
+    def _evict_threshold_s(self, drv: _EstDriver, status_pace: float) -> float:
+        """Seconds without an anchor before an unretired stopped car is hidden."""
+        return max(120.0, 1.5 * self._driver_lap_time(drv)) * max(1.0, status_pace)
+
+    def _pit_lane_tau(self, elapsed_s: float) -> float:
+        """Smooth pit-lane transit from pit entry -> pit box (S/F) -> pit exit."""
+        # Total circular span from _pit_entry_tau (e.g. 0.975) across 0.0 to _pit_exit_tau (e.g. 0.055)
+        entry_to_box = (1.0 - self._pit_entry_tau) % 1.0
+        box_to_exit = self._pit_exit_tau % 1.0
+        t = max(0.0, elapsed_s)
+        # 0..9.5s: decelerate from pit entry to pit box
+        # 9.5..12.5s: stationary tyre change at pit box (tau = 0.0)
+        # 12.5..22.0s: accelerate from pit box to pit exit
+        if t < 9.5:
+            frac = t / 9.5
+            return _wrap_unit(self._pit_entry_tau + entry_to_box * frac)
+        if t < 12.5:
+            return 0.0
+        frac = min(1.0, (t - 12.5) / max(1.0, _PIT_LANE_NOMINAL_S - 12.5))
+        return _wrap_unit(box_to_exit * frac)
+
+    def _seed_grid_driver(self, drv: _EstDriver, ts: float) -> None:
+        """Place a car on the starting grid at race start so dots appear immediately."""
+        if drv.initialized or drv.in_pit or drv.retired or drv.knocked_out:
+            return
+        pos = drv.grid_pos or drv.position
+        if pos is None or pos < 1:
+            return
+        grid_tau = _wrap_unit(-(pos - 1) * 0.0015)
+        drv.on_track = True
+        drv.initialized = True
+        drv.tau = grid_tau
+        drv.target_tau = grid_tau
+        drv.target_ts = ts
+        drv.last_anchor_ts = ts
+        drv.last_real_anchor_ts = ts
+
+    def on_race_start(self, ts: float) -> None:
+        """Seed all grid cars at Start/Finish when a Race or Sprint begins."""
+        if not self._is_race:
+            return
+        self._race_started_ts = ts
+        for drv in self._drivers.values():
+            self._seed_grid_driver(drv, ts)
 
     def _is_driver_frozen(self, drv: _EstDriver, now_ts: float) -> bool:
         if self._status != "red":
@@ -406,6 +474,7 @@ class LivePositionEstimator:
     ) -> None:
         if not 0 <= sector_idx <= 2 or len(mini_counts) <= sector_idx:
             return
+        self._has_mini_sectors = True
         drv = self._get(rn)
         if drv.in_pit or drv.retired or drv.knocked_out:
             return
@@ -469,7 +538,18 @@ class LivePositionEstimator:
         drv.retired = retired
         drv.knocked_out = knocked_out
 
-        if in_pit or retired or knocked_out:
+        if retired or knocked_out:
+            drv.on_track = False
+            drv.initialized = False
+            drv.pit_enter_ts = None
+            drv.last_anchor_tau = None
+            drv.target_ts = None
+            drv.live_pace_mult = 1.0
+            return
+
+        if in_pit:
+            if not was_in_pit or drv.pit_enter_ts is None:
+                drv.pit_enter_ts = ts
             drv.on_track = False
             drv.initialized = False
             drv.last_anchor_tau = None
@@ -477,6 +557,7 @@ class LivePositionEstimator:
             drv.live_pace_mult = 1.0
             return
 
+        drv.pit_enter_ts = None
         if pit_out or (was_in_pit and not in_pit):
             drv.out_lap = True
             drv.live_pace_mult = _QUALI_OUT_LAP_PACE if not self._is_race else 1.0
@@ -490,6 +571,8 @@ class LivePositionEstimator:
         drv.grid_pos = grid_pos
         if drv.position is None:
             drv.position = grid_pos
+        if self._is_race and self._race_started_ts is not None and drv.laps_completed == 0:
+            self._seed_grid_driver(drv, self._race_started_ts)
 
     def on_gap_update(
         self,
@@ -506,6 +589,14 @@ class LivePositionEstimator:
             drv.interval_s = interval_s
         if ts is not None:
             drv.gap_ts = ts
+        if (
+            self._is_race
+            and self._race_started_ts is not None
+            and not drv.initialized
+            and drv.laps_completed == 0
+            and (ts is None or (ts - self._race_started_ts) <= 10.0)
+        ):
+            self._seed_grid_driver(drv, self._race_started_ts)
 
     # ------------------------------------------------------------------
     # Projection & per-frame estimation
@@ -555,7 +646,12 @@ class LivePositionEstimator:
                 continue
 
             age = (now_ts - drv.last_anchor_ts) if drv.last_anchor_ts is not None else 0.0
-            stale = age > _STALE_THRESHOLD_S
+            stale_thresh = self._stale_threshold_s(drv, status_pace)
+            stopped_thresh = self._stopped_threshold_s(drv, status_pace)
+            if self._status != "red" and age > stopped_thresh:
+                # Car hasn't crossed a timing loop for too long — freeze instead of ghost-lapping
+                continue
+            stale = age > stale_thresh
             lap_t = self._driver_lap_time(drv)
             pace = self._driver_pace_mult(drv, now_ts, status_pace, stale)
 
@@ -573,7 +669,7 @@ class LivePositionEstimator:
                     and not d.in_pit
                     and not d.retired
                     and d.last_anchor_ts is not None
-                    and (now_ts - d.last_anchor_ts) < _STALE_THRESHOLD_S
+                    and (now_ts - d.last_anchor_ts) < self._stale_threshold_s(d, status_pace)
                 ):
                     active_by_pos[d.position] = d
 
@@ -583,6 +679,10 @@ class LivePositionEstimator:
             for drv in self._drivers.values():
                 if drv is leader or drv.in_pit or drv.retired or drv.knocked_out:
                     continue
+                # Don't let gap fusion drag a stopped/unanchored car around the track
+                if drv.initialized and drv.last_anchor_ts is not None:
+                    if (now_ts - drv.last_anchor_ts) > self._stopped_threshold_s(drv, status_pace):
+                        continue
                 # Decay / skip stale gap updates (> 25 s old) when timestamped
                 gap_age = (now_ts - drv.gap_ts) if drv.gap_ts is not None else 0.0
                 if gap_age > 25.0:
@@ -647,15 +747,45 @@ class LivePositionEstimator:
         out: dict[str, EstimatedPosition] = {}
 
         for rn, drv in self._drivers.items():
-            if not drv.on_track or not drv.initialized or drv.in_pit or drv.retired or drv.knocked_out:
+            if drv.retired or drv.knocked_out:
+                out[rn] = EstimatedPosition(0.0, 0.0, 0.0, stale=False)
+                continue
+
+            if drv.in_pit:
+                # In Races/Sprints, show active pit stops gliding along the pit lane
+                # instead of vanishing; hide if parked in the garage (>60 s) or red-flagged.
+                if (
+                    self._is_race
+                    and self._status != "red"
+                    and drv.pit_enter_ts is not None
+                    and (now_ts - drv.pit_enter_ts) <= _PIT_LANE_MAX_S
+                ):
+                    pit_tau = self._pit_lane_tau(now_ts - drv.pit_enter_ts)
+                    x, y, dist = self._tau_to_xy(pit_tau)
+                    out[rn] = EstimatedPosition(x=x, y=y, relative_distance=dist, stale=False)
+                else:
+                    out[rn] = EstimatedPosition(0.0, 0.0, 0.0, stale=False)
+                continue
+
+            if not drv.on_track or not drv.initialized:
                 out[rn] = EstimatedPosition(0.0, 0.0, 0.0, stale=False)
                 continue
 
             frozen = self._is_driver_frozen(drv, now_ts)
             age = (now_ts - drv.last_anchor_ts) if drv.last_anchor_ts is not None else 0.0
-            stale = (not frozen) and (age > _STALE_THRESHOLD_S)
+            stale_thresh = self._stale_threshold_s(drv, status_pace)
+            stopped_thresh = self._stopped_threshold_s(drv, status_pace)
+            evict_thresh = self._evict_threshold_s(drv, status_pace)
 
-            if not frozen and dt > 0.0:
+            if not frozen and age > evict_thresh:
+                # Car has had zero timing updates for >1.5 laps (likely retired/parked)
+                out[rn] = EstimatedPosition(0.0, 0.0, 0.0, stale=False)
+                continue
+
+            stopped = (not frozen) and (age > stopped_thresh)
+            stale = (not frozen) and (age > stale_thresh)
+
+            if not frozen and not stopped and dt > 0.0:
                 lap_t = self._driver_lap_time(drv)
                 pace = self._driver_pace_mult(drv, now_ts, status_pace, stale)
                 base_step = dt / (lap_t * pace)

@@ -6,8 +6,10 @@ and the real SignalR client for production (live sessions).
 """
 
 import asyncio
+import json
 import logging
 import os
+import time
 from collections import deque
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Query
@@ -55,6 +57,7 @@ class LiveSession:
         speed: float = 10.0,
         use_signalr: bool = False,
         strip_positions: bool = False,
+        replayer_kind: str = "jsonstream",
     ):
         """Start the live session.
 
@@ -91,12 +94,18 @@ class LiveSession:
         estimator_profile = None
         if year and round_num:
             track_data = _find_track_data(year, round_num, self.session_type)
+            if track_data is None and data_dir and replayer_kind == "openf1":
+                track_data = _load_benchmark_profile(data_dir)
             if track_data is None and openf1_track_fallback_enabled():
                 track_data = await openf1_track.get_or_fetch_circuit_profile(year, round_num)
             if track_data:
                 track_norm = track_data.get("norm")
                 track_points = track_data.get("track_points")
                 estimator_profile = track_data.get("estimator_profile")
+                if estimator_profile is None and data_dir and replayer_kind == "openf1":
+                    bench_prof = _load_benchmark_profile(data_dir)
+                    if bench_prof:
+                        estimator_profile = bench_prof.get("estimator_profile")
                 if estimator_profile is None and openf1_track_fallback_enabled():
                     cached_profile = openf1_track.get_cached_circuit_profile(year, round_num)
                     if cached_profile:
@@ -119,14 +128,27 @@ class LiveSession:
         )
 
         if data_dir:
-            # Recordings made while signed in include car positions
-            self._recorded_positions = (
-                not strip_positions
-                and os.path.exists(os.path.join(data_dir, "Position.z.jsonStream"))
-            )
-            from services.live_test_replayer import LiveTestReplayer
-            self._replayer = LiveTestReplayer(data_dir, speed_multiplier=speed)
-            self._replayer.load()
+            if replayer_kind == "openf1":
+                self._recorded_positions = (
+                    not strip_positions
+                    and os.path.exists(os.path.join(data_dir, "location_windows.json"))
+                )
+                from services.openf1_test_replayer import OpenF1TestReplayer
+                self._replayer = OpenF1TestReplayer(
+                    data_dir,
+                    speed_multiplier=speed,
+                    include_positions=not strip_positions,
+                )
+                await asyncio.to_thread(self._replayer.load)
+            else:
+                # Recordings made while signed in include car positions
+                self._recorded_positions = (
+                    not strip_positions
+                    and os.path.exists(os.path.join(data_dir, "Position.z.jsonStream"))
+                )
+                from services.live_test_replayer import LiveTestReplayer
+                self._replayer = LiveTestReplayer(data_dir, speed_multiplier=speed)
+                await asyncio.to_thread(self._replayer.load)
             self._task = asyncio.create_task(self._run_replayer())
             self._mode = "replayer"
         elif use_signalr:
@@ -261,9 +283,11 @@ class LiveSession:
         idx = replayer._current_index
         while idx < len(replayer._messages) and replayer._messages[idx].timestamp < target_ts:
             msg = replayer._messages[idx]
-            self._state_manager.process_message(msg.topic, msg.data, msg.timestamp)
+            if not (self._strip_positions and msg.topic in ("Position", "Position.z")):
+                self._state_manager.process_message(msg.topic, msg.data, msg.timestamp)
             idx += 1
         replayer._current_index = idx
+        self._cached_frame = None
         self._state_manager.skip_new_radio()
         logger.info(f"Skipped forward {seconds}s: {current_ts:.1f}s -> {target_ts:.1f}s (idx {idx})")
 
@@ -354,12 +378,46 @@ def _find_track_data(year: int, round_num: int, session_type: str) -> dict | Non
 
 
 def _get_test_data_dir(year: int, round_num: int, session_type: str) -> str | None:
-    """Find test data directory for a given session."""
-    base = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "live_test")
-    path = os.path.join(base, f"{year}_{round_num}_{session_type}")
-    if os.path.isdir(path):
-        return path
+    """Find .jsonStream test data directory for a given session."""
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "live_test"),
+    ]
+    data_dir = os.environ.get("DATA_DIR")
+    if data_dir:
+        candidates.append(os.path.join(data_dir, "live_test"))
+    for base in candidates:
+        path = os.path.join(base, f"{year}_{round_num}_{session_type}")
+        if os.path.isdir(path):
+            return path
     return None
+
+
+def _get_benchmark_cache_dir(year: int, round_num: int, session_type: str) -> str | None:
+    """Find a cached OpenF1 benchmark session directory (preferring ``*_full``)."""
+    from services import openf1_track
+
+    info = openf1_track.get_circuit_info(year, round_num)
+    if not info:
+        return None
+    slug = info["slug"]
+    base = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "benchmark_cache")
+    for suffix in ("_full", ""):
+        path = os.path.join(base, f"{slug}_{year}_{session_type}{suffix}")
+        if os.path.isfile(os.path.join(path, "laps.json")) and os.path.isfile(os.path.join(path, "meta.json")):
+            return path
+    return None
+
+
+def _load_benchmark_profile(cache_dir: str) -> dict | None:
+    path = os.path.join(cache_dir, "profile.json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as exc:
+        logger.warning(f"Failed to load benchmark profile {path}: {exc}")
+        return None
 
 
 async def _get_or_create_session(
@@ -372,12 +430,13 @@ async def _get_or_create_session(
 ) -> LiveSession | None:
     """Get existing live session or create a new one.
 
-    source: "auto" (test data if available, else SignalR), "test", or "signalr"
+    source: "auto" (live_test -> benchmark_cache -> SignalR), "test", "benchmark", or "signalr"
     """
     key = f"{year}_{round_num}_{session_type}{':nopos' if strip_positions else ''}"
 
     if key not in _live_sessions:
         data_dir = _get_test_data_dir(year, round_num, session_type)
+        bench_dir = _get_benchmark_cache_dir(year, round_num, session_type)
 
         if source == "signalr":
             # Force real SignalR connection
@@ -387,7 +446,7 @@ async def _get_or_create_session(
                 year=year, round_num=round_num, use_signalr=True, strip_positions=strip_positions
             )
         elif source == "test" and data_dir:
-            # Force test replayer
+            # Force .jsonStream test replayer
             session = LiveSession(key, session_type)
             _live_sessions[key] = session
             await session.start(
@@ -396,9 +455,22 @@ async def _get_or_create_session(
                 data_dir=data_dir,
                 speed=speed,
                 strip_positions=strip_positions,
+                replayer_kind="jsonstream",
+            )
+        elif source == "benchmark" and bench_dir:
+            # Force cached OpenF1 benchmark replayer
+            session = LiveSession(key, session_type)
+            _live_sessions[key] = session
+            await session.start(
+                year=year,
+                round_num=round_num,
+                data_dir=bench_dir,
+                speed=speed,
+                strip_positions=strip_positions,
+                replayer_kind="openf1",
             )
         elif source == "auto":
-            # Auto: use test data if available, otherwise try SignalR
+            # Auto: .jsonStream test data -> OpenF1 benchmark cache -> real SignalR
             if data_dir:
                 session = LiveSession(key, session_type)
                 _live_sessions[key] = session
@@ -408,6 +480,18 @@ async def _get_or_create_session(
                     data_dir=data_dir,
                     speed=speed,
                     strip_positions=strip_positions,
+                    replayer_kind="jsonstream",
+                )
+            elif bench_dir:
+                session = LiveSession(key, session_type)
+                _live_sessions[key] = session
+                await session.start(
+                    year=year,
+                    round_num=round_num,
+                    data_dir=bench_dir,
+                    speed=speed,
+                    strip_positions=strip_positions,
+                    replayer_kind="openf1",
                 )
             else:
                 session = LiveSession(key, session_type)
@@ -454,7 +538,7 @@ async def live_websocket(
     if is_public_mode():
         await websocket.close(code=4403, reason="Live timing is not available here")
         return
-    if not is_valid_session(year, round_num, type) or source not in ("auto", "test", "signalr"):
+    if not is_valid_session(year, round_num, type) or source not in ("auto", "test", "benchmark", "signalr"):
         await websocket.close(code=4400, reason="Invalid session")
         return
 

@@ -5,3 +5,5 @@ __pycache__/
 data/sessions/
 data/fastf1-cache/
 data/pit_loss_raw.json
+data/benchmark_cache/
+data/benchmark_results/

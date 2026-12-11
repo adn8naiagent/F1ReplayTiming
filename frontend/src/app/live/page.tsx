@@ -94,6 +94,35 @@ function LiveTiming() {
   }
   const speed = Number(searchParams.get("speed") || "10");
   const devMode = searchParams.get("dev") === "1";
+  const initialStripPositions =
+    searchParams.get("strip_positions") === "1" ||
+    searchParams.get("strip_positions") === "true";
+  const [stripPositions, setStripPositions] = useState(initialStripPositions);
+
+  const setPositionMode = useCallback((estimated: boolean) => {
+    setStripPositions(estimated);
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      if (estimated) {
+        url.searchParams.set("strip_positions", "1");
+      } else {
+        url.searchParams.delete("strip_positions");
+      }
+      window.history.replaceState({}, "", url.toString());
+    }
+  }, []);
+
+  const openCompareTab = useCallback(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    url.searchParams.set("dev", "1");
+    if (stripPositions) {
+      url.searchParams.delete("strip_positions");
+    } else {
+      url.searchParams.set("strip_positions", "1");
+    }
+    window.open(url.toString(), "_blank");
+  }, [stripPositions]);
 
   const [selectedDrivers, setSelectedDrivers] = useState<string[]>([]);
   // Track map coloured by a selected driver's sectors (qualifying and practice)
@@ -238,7 +267,7 @@ function LiveTiming() {
     if (v > 0 && broadcastMuted) toggleBroadcastMute();
   };
 
-  const live = useLiveSocket(year, round, sessionType, speed, effectiveDelay);
+  const live = useLiveSocket(year, round, sessionType, speed, effectiveDelay, stripPositions);
   const latestFrame = useRef(live.frame);
   latestFrame.current = live.frame;
   const broadcastLive = useMemo(() => ({
@@ -1032,28 +1061,63 @@ function LiveTiming() {
           )}
 
           {/* Dev controls (test replayer only — add ?dev=1 to URL) */}
-          {devMode && live.frame && (
+          {devMode && (
             <div className="flex items-center gap-2">
-              <span className="text-[10px] font-mono text-f1-muted">
-                {(() => {
-                  const t = live.frame.timestamp;
-                  const h = Math.floor(t / 3600);
-                  const m = Math.floor((t % 3600) / 60);
-                  const s = Math.floor(t % 60);
-                  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-                })()}
-              </span>
-              <div className="flex items-center gap-1">
-                {[60, 300, 600, 1800].map((s) => (
-                  <button
-                    key={s}
-                    onClick={() => live.send(JSON.stringify({ command: "skip", seconds: s }))}
-                    className="px-1.5 py-0.5 bg-f1-dark border border-f1-border rounded text-[10px] font-bold text-f1-muted hover:text-white hover:border-f1-muted transition-colors"
-                  >
-                    +{s >= 60 ? `${s / 60}m` : `${s}s`}
-                  </button>
-                ))}
+              <div className="flex items-center rounded border border-f1-border overflow-hidden text-[10px] font-bold">
+                <button
+                  onClick={() => setPositionMode(false)}
+                  className={`px-2 py-0.5 transition-colors ${
+                    !stripPositions
+                      ? "bg-emerald-600/30 text-emerald-300"
+                      : "bg-f1-dark text-f1-muted hover:text-white"
+                  }`}
+                  title="Use actual GPS positions (Position.z / OpenF1 /location)"
+                >
+                  GPS
+                </button>
+                <button
+                  onClick={() => setPositionMode(true)}
+                  className={`px-2 py-0.5 border-l border-f1-border transition-colors ${
+                    stripPositions
+                      ? "bg-amber-500/30 text-amber-300"
+                      : "bg-f1-dark text-f1-muted hover:text-white"
+                  }`}
+                  title="Strip GPS positions and force timing-based LivePositionEstimator"
+                >
+                  Estimated
+                </button>
               </div>
+              <button
+                onClick={openCompareTab}
+                className="px-1.5 py-0.5 bg-f1-dark border border-f1-border rounded text-[10px] font-bold text-f1-muted hover:text-white hover:border-f1-muted transition-colors"
+                title={`Open ${stripPositions ? "Actual GPS" : "Estimated"} in a new tab for side-by-side comparison`}
+              >
+                {stripPositions ? "Open GPS ↗" : "Open Est ↗"}
+              </button>
+              {live.frame && (
+                <>
+                  <span className="text-[10px] font-mono text-f1-muted">
+                    {(() => {
+                      const t = live.frame.timestamp;
+                      const h = Math.floor(t / 3600);
+                      const m = Math.floor((t % 3600) / 60);
+                      const s = Math.floor(t % 60);
+                      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+                    })()}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {[60, 300, 600, 1800].map((s) => (
+                      <button
+                        key={s}
+                        onClick={() => live.send(JSON.stringify({ command: "skip", seconds: s }))}
+                        className="px-1.5 py-0.5 bg-f1-dark border border-f1-border rounded text-[10px] font-bold text-f1-muted hover:text-white hover:border-f1-muted transition-colors"
+                      >
+                        +{s >= 60 ? `${s / 60}m` : `${s}s`}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
             </div>
           )}
 

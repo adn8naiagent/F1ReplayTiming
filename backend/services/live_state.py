@@ -1406,6 +1406,8 @@ class LiveStateManager:
                 # Pit exits before the start (e.g. laps to the grid) aren't out-laps
                 for drv in self._drivers.values():
                     drv.out_lap = False
+                if self._estimator is not None and self._is_race:
+                    self._estimator.on_race_start(_ts)
             self._session_status = new_status
 
     # --- SessionData --------------------------------------------------

@@ -456,3 +456,169 @@ def test_lap1_standing_start_pace_and_multi_lap_merge():
     assert merged["estimator_profile"]["ref_lap_time"] == pytest.approx(82.0)
     assert merged["estimator_profile"]["sector_time_fracs"] == [0.32, 0.67]
     assert merged["rotation"] == 90.0
+
+
+def test_live_session_get_frame_and_skip_forward_strip_positions():
+    """LiveSession.get_frame() caches frames without NameError, and skip_forward respects strip_positions."""
+    from routers.live import LiveSession
+    from services.live_test_replayer import _Message
+
+    session = LiveSession("2025_4_R:nopos", "R")
+    session._strip_positions = True
+    session._mode = "replayer"
+    session._state_manager = LiveStateManager(
+        session_type="R",
+        track_norm={"x_min": -5000.0, "y_min": -5000.0, "scale": 10000.0},
+        track_points=_circle_track(120),
+        estimator_profile={"ref_lap_time": 90.0},
+        enable_estimator=True,
+    )
+
+    class _DummyReplayer:
+        def __init__(self):
+            self._current_index = 0
+            self._messages = [
+                _Message(0.0, "DriverList", {"1": {"Tla": "VER", "TeamName": "RBR", "TeamColour": "3671C6"}}),
+                _Message(1.0, "TimingData", {"Lines": {"1": {"Position": "1", "Sectors": {"0": {"Value": "28.000"}}}}}),
+                _Message(2.0, "Position", {"Position": [{"Timestamp": "2025-04-13T15:05:00Z", "Entries": {"1": {"X": 100, "Y": 200, "Status": "OnTrack"}}}]}),
+                _Message(10.0, "TimingData", {"Lines": {"1": {"Sectors": {"1": {"Value": "35.000"}}}}}),
+            ]
+
+        @property
+        def current_timestamp(self):
+            return self._messages[self._current_index].timestamp if self._current_index < len(self._messages) else 10.0
+
+    session._replayer = _DummyReplayer()
+    session.skip_forward(5.0)
+
+    frame = session.get_frame()
+    assert frame is not None
+    assert frame["position_source"] == "estimated"
+    # Second call within 0.4s returns cached frame
+    assert session.get_frame() is frame
+
+
+def test_openf1_test_replayer_gps_and_estimated(tmp_path):
+    """OpenF1TestReplayer replays both real GPS and estimated positions depending on strip_positions."""
+    import json
+    from services.openf1_test_replayer import OpenF1TestReplayer
+
+    (tmp_path / "meta.json").write_text(json.dumps({
+        "track": {"year": 2025, "round_number": 4, "slug": "sakhir", "location": "Sakhir", "event_name": "Bahrain Grand Prix"},
+        "session_code": "R",
+        "session_name": "Race",
+    }))
+    (tmp_path / "laps.json").write_text(json.dumps([
+        {
+            "driver_number": 81,
+            "lap_number": 1,
+            "date_start": "2025-04-13T15:03:50+00:00",
+            "duration_sector_1": 30.0,
+            "duration_sector_2": 40.0,
+            "duration_sector_3": 25.0,
+            "lap_duration": 95.0,
+            "is_pit_out_lap": False,
+        },
+    ]))
+    (tmp_path / "position.json").write_text(json.dumps([
+        {"date": "2025-04-13T15:03:45+00:00", "driver_number": 81, "position": 1},
+    ]))
+    (tmp_path / "intervals.json").write_text(json.dumps([]))
+    (tmp_path / "pit.json").write_text(json.dumps([]))
+    (tmp_path / "race_control.json").write_text(json.dumps([]))
+    (tmp_path / "location_windows.json").write_text(json.dumps([
+        {
+            "name": "full_race",
+            "start": "2025-04-13T15:03:48+00:00",
+            "end": "2025-04-13T15:05:30+00:00",
+            "rows": [
+                {"date": "2025-04-13T15:03:55+00:00", "driver_number": 81, "x": 1000, "y": 500, "z": 0},
+                {"date": "2025-04-13T15:03:56+00:00", "driver_number": 81, "x": 1200, "y": 600, "z": 0},
+            ],
+        }
+    ]))
+
+    replayer = OpenF1TestReplayer(str(tmp_path), speed_multiplier=10.0)
+    replayer.load()
+    topics = {m.topic for m in replayer._messages}
+    assert {"DriverList", "TimingData", "Position", "SessionStatus"}.issubset(topics)
+
+    # 1. With GPS positions included
+    sm_gps = LiveStateManager(
+        session_type="R",
+        track_norm={"x_min": -5000.0, "y_min": -5000.0, "scale": 10000.0},
+        track_points=_circle_track(120),
+        estimator_profile={"ref_lap_time": 95.0},
+        enable_estimator=True,
+    )
+    for m in replayer._messages:
+        sm_gps.process_message(m.topic, m.data, m.timestamp)
+    frame_gps = sm_gps.get_frame()
+    assert frame_gps["position_source"] == "gps"
+    assert frame_gps["drivers"][0]["abbr"] == "PIA"
+
+    # 2. With Position stripped -> forces LivePositionEstimator
+    sm_est = LiveStateManager(
+        session_type="R",
+        track_norm={"x_min": -5000.0, "y_min": -5000.0, "scale": 10000.0},
+        track_points=_circle_track(120),
+        estimator_profile={"ref_lap_time": 95.0},
+        enable_estimator=True,
+    )
+    for m in replayer._messages:
+        if m.topic in ("Position", "Position.z"):
+            continue
+        sm_est.process_message(m.topic, m.data, m.timestamp)
+    frame_est = sm_est.get_frame()
+    assert frame_est["position_source"] == "estimated"
+    assert frame_est["drivers"][0]["abbr"] == "PIA"
+    assert frame_est["drivers"][0]["x"] != 0.0 or frame_est["drivers"][0]["y"] != 0.0
+
+
+def test_race_start_seeds_grid_and_no_mid_sector_dimming():
+    """Grid cars appear immediately on race start and do not dim mid-sector without mini-sectors."""
+    est = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 95.0})
+    est.on_grid_position("81", 1)
+    est.on_grid_position("16", 2)
+    est.on_race_start(ts=0.0)
+
+    # Immediately visible at t=0.5s (before Sector 1 ends!)
+    p0 = est.estimate(0.5)
+    assert p0["81"].x != 0.0 or p0["81"].y != 0.0
+    assert p0["16"].x != 0.0 or p0["16"].y != 0.0
+    assert p0["81"].stale is False
+    # P1 ahead of P2 on grid launch
+    assert _wrap_signed(p0["81"].relative_distance - p0["16"].relative_distance) > 0.0
+
+    # At t=35s (mid-sector without mini-sectors), car must still NOT be dimmed
+    for t in np.arange(1.0, 36.0, 0.5):
+        p_mid = est.estimate(float(t))
+    assert p_mid["81"].stale is False
+
+
+def test_stopped_car_freezes_then_evicts_and_race_pit_stays_visible():
+    """Unanchored stopped cars freeze then hide; active race pit stops remain visible in pit lane."""
+    est = LivePositionEstimator(_circle_xy(), is_race=True, estimator_profile={"ref_lap_time": 90.0})
+    est.on_mini_sector("1", sector_idx=0, seg_idx=0, mini_counts=[8, 8, 8], ts=0.0)
+
+    # Advance past stale (20s) + stopped (40s) without any further anchors
+    for t in np.arange(0.5, 45.0, 0.5):
+        p_stop = est.estimate(float(t))["1"]
+    assert p_stop.stale is True
+    frozen_d = p_stop.relative_distance
+
+    # Must remain frozen (not ghost-lapping) between 45s and 60s
+    for t in np.arange(45.5, 60.5, 0.5):
+        p_later = est.estimate(float(t))["1"]
+    assert p_later.relative_distance == pytest.approx(frozen_d, abs=1e-6)
+
+    # Past evict threshold (>1.5 laps = 135s), hidden completely
+    p_evict = est.estimate(140.0)["1"]
+    assert p_evict.x == 0.0 and p_evict.y == 0.0
+
+    # Active race pit stop stays visible in pit lane for ~22s, then hides if parked >60s
+    est.on_pit_state("4", in_pit=True, pit_out=False, retired=False, knocked_out=False, ts=10.0)
+    p_pit_mid = est.estimate(20.0)["4"]
+    assert (p_pit_mid.x != 0.0 or p_pit_mid.y != 0.0) and p_pit_mid.stale is False
+    p_pit_garage = est.estimate(80.0)["4"]
+    assert p_pit_garage.x == 0.0 and p_pit_garage.y == 0.0

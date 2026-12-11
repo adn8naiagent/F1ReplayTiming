@@ -43,6 +43,7 @@ export function useLiveSocket(
   sessionType: string = "R",
   speed: number = 10,
   delayOffset: number = 0,
+  stripPositions: boolean = false,
 ) {
   const wsRef = useRef<WebSocket | null>(null);
   const bufferRef = useRef<BufferedFrame[]>([]);
@@ -131,7 +132,9 @@ export function useLiveSocket(
     let aborted = false;
     bufferRef.current = [];
     shownRef.current = null;
-    const url = wsUrl(`/ws/live/${year}/${round}?type=${sessionType}&speed=${speed}`);
+    setState((s) => ({ ...s, connected: false, ready: false, loading: true, frame: null, error: null }));
+    const qs = `type=${sessionType}&speed=${speed}${stripPositions ? "&strip_positions=true" : ""}`;
+    const url = wsUrl(`/ws/live/${year}/${round}?${qs}`);
     const ws = new WebSocket(url);
     wsRef.current = ws;
 
@@ -224,7 +227,7 @@ export function useLiveSocket(
       aborted = true;
       ws.close();
     };
-  }, [year, round, sessionType, speed]);
+  }, [year, round, sessionType, speed, stripPositions]);
 
   const send = useCallback((msg: string) => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
