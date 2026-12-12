@@ -15,6 +15,8 @@ frontend/out/
 backend/data/sessions/
 backend/data/live_test/
 backend/data/fastf1-cache/
+backend/data/benchmark_cache/
+backend/data/benchmark_results/
 
 # Environment
 .env

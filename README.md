@@ -27,8 +27,8 @@ A web app for watching Formula 1 sessions with real timing data, car positions o
 ## Features
 
 - **F1 TV broadcast** (new in 2.5, live timing in 2.5.1) - watch a session's F1 TV broadcast inside the app, live or as a replay, synced automatically to the timing, with onboard cameras, telemetry and mini-sectors beside it. See [F1 TV broadcast](#f1-tv-broadcast)
-- **Live timing** (Beta) - connect to live F1 sessions during race weekends with real-time data from the F1 SignalR stream, including a broadcast delay slider and automatic detection of post-session replays
-- **Track map** with real-time car positions from GPS telemetry, updating every 0.5 seconds with smooth interpolation, marshal sector flags, and toggleable corner numbers
+- **Live timing** (Beta) - connect to live F1 sessions during race weekends with real-time data from the F1 SignalR stream, including a broadcast delay slider, automatic detection of post-session replays, and timing-estimated car track positions when running without a paid F1 TV subscription
+- **Track map** with real-time car positions from GPS telemetry (or timing-estimated positions without an F1 TV subscription), updating every 0.5 seconds with smooth interpolation, marshal sector flags, and toggleable corner numbers
 - **Driver leaderboard** showing position, gap to leader, interval, last lap time, sector indicators (qualifying/practice), tyre compound and age, tyre history, pit stop count and live pit timer, grid position changes, fastest lap indicator, investigation/penalty status, and sub-1-second interval highlighting
 - **Team radio** - the radio messages F1 picks for the world feed pop up over the track map with the driver, a caption and the audio, in replays and live timing (requires an F1 TV sign-in). Captions are made locally on your server with [Whisper](https://github.com/SYSTRAN/faster-whisper), and can optionally be improved by an AI model through OpenRouter. Choose the models in Settings > Team Radio. Accuracy varies depending on quality and clarity
 - **Race control messages** - steward decisions, investigations, penalties, track limits, and flag changes displayed in a draggable overlay on the track map with optional sound notifications
@@ -183,6 +183,18 @@ All configuration is managed through the `.env` file. No need to edit `docker-co
 | `TEAM_RADIO_LIVE_MODEL` | `TEAM_RADIO_MODEL` | Whisper model for live timing only, where a caption needs to be ready within your broadcast delay. Same choices. For example, `large-v3-turbo` for replays and `small.en` for live |
 | `TEAM_RADIO_AI` | `false` | Improve captions with an AI model through OpenRouter (needs `OPENROUTER_API_KEY`). Sends each clip's audio and Whisper's caption, with the session's drivers and F1 terms. If a request fails, Whisper's caption is kept |
 | `TEAM_RADIO_AI_MODEL` | `google/gemini-3.5-flash-lite` | OpenRouter model for AI captions; it must accept audio. Also `google/gemini-3.5-flash`, `google/gemini-2.5-flash`, `openai/gpt-audio-mini`. The default costs a few cents a race weekend |
+| `ESTIMATED_LIVE_POSITIONS` | `true` | Estimate live car positions on the track map from free SignalR timing data (mini-sectors, sectors, gaps) when F1 TV live GPS (`Position.z`) is unavailable |
+| `OPENF1_TRACK_FALLBACK` | `true` | Fetch and cache historical circuit outlines and speed profiles from OpenF1's free historical API when no local `track.json` exists |
+
+### Estimated live car positions (no F1 TV subscription required)
+
+Without an F1 TV sign-in, F1's free live SignalR stream still delivers timing data (lap completions, sector times, mini-sectors, race gaps/intervals, pit flags, and track status) but omits the paid `Position.z` GPS feed. When `Position.z` is unavailable (or stalls for more than 10 seconds), F1 Replay Timing automatically estimates smooth car positions on the track map:
+
+- **Circuit outlines & speed profiles:** If no local `track.json` exists for the circuit, the backend fetches a single completed historical flying lap from [OpenF1](https://openf1.org/)'s free unauthenticated historical API (at most once per circuit, cached locally under `circuits/<slug>.json`) to build the track outline, sector boundaries, mini-sector counts, and a speed-vs-distance profile (`time_to_dist`) so cars naturally brake into corners and accelerate on straights.
+- **Timing fusion:** Combines free SignalR anchors (mini-sectors, sector completions, lap crossings, pit-out exits, and live race gaps/intervals) with track-status pace scaling (Green, Yellow, VSC, Safety Car, Red Flag) and strictly non-reversing smoothing.
+- **Transparency & automatic GPS handoff:** An **Estimated positions** badge appears in the bottom-left corner of the track map while estimating, and cars without a recent timing anchor dim subtly to indicate lower confidence (freezing and then hiding if timing stops completely). Active race pit stops remain visible moving through the pit lane. If you sign in with F1 TV and `Position.z` arrives, live GPS takes over immediately.
+- **Configuration:** Enabled by default via `ESTIMATED_LIVE_POSITIONS=true` and `OPENF1_TRACK_FALLBACK=true` in `.env` (either can be disabled independently).
+- **Local testing & GPS comparison:** Open `/live?year=2025&round=4&type=R&speed=1&dev=1` (using a `.jsonStream` recording in `backend/data/live_test/` or a cached OpenF1 benchmark session in `backend/data/benchmark_cache/`) to switch between **GPS** and **Estimated** (`?strip_positions=1`) in the dev toolbar or open both side-by-side.
 
 ### F1 TV account
 
@@ -430,6 +442,8 @@ The broadcast sync feature lets you match the replay to a recording of a session
 ## Acknowledgements
 
 This project is powered by [FastF1](https://github.com/theOehrly/Fast-F1), an open-source Python library for accessing Formula 1 timing and telemetry data. FastF1 is the original inspiration and data source for this project - without it, none of this would be possible.
+
+Free historical circuit outlines and speed profiles for live timing without an F1 TV subscription are powered by [OpenF1](https://openf1.org/).
 
 ## License
 

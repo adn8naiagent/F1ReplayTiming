@@ -6,8 +6,10 @@ and the real SignalR client for production (live sessions).
 """
 
 import asyncio
+import json
 import logging
 import os
+import time
 from collections import deque
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Query
@@ -40,9 +42,12 @@ class LiveSession:
         self._msg_logged = False
         self._radio_tasks: set[asyncio.Task] = set()
         self._recorded_positions = False
+        self._strip_positions = False
         self._year: int | None = None  # picks the team radio caption vocabulary
         self._history: deque[dict] = deque(maxlen=_HISTORY_S)
         self._history_task: asyncio.Task | None = None
+        self._cached_frame: dict | None = None
+        self._cached_frame_mono: float = 0.0
 
     async def start(
         self,
@@ -51,6 +56,8 @@ class LiveSession:
         data_dir: str | None = None,
         speed: float = 10.0,
         use_signalr: bool = False,
+        strip_positions: bool = False,
+        replayer_kind: str = "jsonstream",
     ):
         """Start the live session.
 
@@ -60,7 +67,10 @@ class LiveSession:
         if self._started:
             return
         self._year = year or None
+        self._strip_positions = strip_positions
 
+        from app_config import estimated_live_positions_enabled, openf1_track_fallback_enabled
+        from services import openf1_track
         from services.live_state import LiveStateManager
         from services.storage import get_json
 
@@ -81,11 +91,25 @@ class LiveSession:
         # Load track normalization params and outline for position mapping
         track_norm = None
         track_points = None
+        estimator_profile = None
         if year and round_num:
             track_data = _find_track_data(year, round_num, self.session_type)
+            if track_data is None and data_dir and replayer_kind == "openf1":
+                track_data = _load_benchmark_profile(data_dir)
+            if track_data is None and openf1_track_fallback_enabled():
+                track_data = await openf1_track.get_or_fetch_circuit_profile(year, round_num)
             if track_data:
                 track_norm = track_data.get("norm")
                 track_points = track_data.get("track_points")
+                estimator_profile = track_data.get("estimator_profile")
+                if estimator_profile is None and data_dir and replayer_kind == "openf1":
+                    bench_prof = _load_benchmark_profile(data_dir)
+                    if bench_prof:
+                        estimator_profile = bench_prof.get("estimator_profile")
+                if estimator_profile is None and openf1_track_fallback_enabled():
+                    cached_profile = openf1_track.get_cached_circuit_profile(year, round_num)
+                    if cached_profile:
+                        estimator_profile = cached_profile.get("estimator_profile")
                 if track_norm and track_points:
                     logger.info(f"Loaded track data for live session {year}/{round_num}/{self.session_type}: "
                                 f"{len(track_points)} points, norm={track_norm}")
@@ -99,14 +123,32 @@ class LiveSession:
             track_points=track_points,
             # The test replayer runs at `speed`; positions play out at the same rate
             clock_rate=speed if data_dir else 1.0,
+            estimator_profile=estimator_profile,
+            enable_estimator=estimated_live_positions_enabled(),
         )
 
         if data_dir:
-            # Recordings made while signed in include car positions
-            self._recorded_positions = os.path.exists(os.path.join(data_dir, "Position.z.jsonStream"))
-            from services.live_test_replayer import LiveTestReplayer
-            self._replayer = LiveTestReplayer(data_dir, speed_multiplier=speed)
-            self._replayer.load()
+            if replayer_kind == "openf1":
+                self._recorded_positions = (
+                    not strip_positions
+                    and os.path.exists(os.path.join(data_dir, "location_windows.json"))
+                )
+                from services.openf1_test_replayer import OpenF1TestReplayer
+                self._replayer = OpenF1TestReplayer(
+                    data_dir,
+                    speed_multiplier=speed,
+                    include_positions=not strip_positions,
+                )
+                await asyncio.to_thread(self._replayer.load)
+            else:
+                # Recordings made while signed in include car positions
+                self._recorded_positions = (
+                    not strip_positions
+                    and os.path.exists(os.path.join(data_dir, "Position.z.jsonStream"))
+                )
+                from services.live_test_replayer import LiveTestReplayer
+                self._replayer = LiveTestReplayer(data_dir, speed_multiplier=speed)
+                await asyncio.to_thread(self._replayer.load)
             self._task = asyncio.create_task(self._run_replayer())
             self._mode = "replayer"
         elif use_signalr:
@@ -166,6 +208,8 @@ class LiveSession:
 
     async def _on_message(self, topic: str, data: dict, timestamp: float):
         """Handle a message from the replayer or SignalR client."""
+        if self._strip_positions and topic in ("Position", "Position.z"):
+            return
         if not self._msg_logged:
             logger.info(f"First SignalR message received: topic={topic}")
             self._msg_logged = True
@@ -212,10 +256,21 @@ class LiveSession:
         return list(self._history)
 
     def get_frame(self) -> dict | None:
-        """Get the current frame from the state manager."""
+        """Get the current frame from the state manager.
+
+        Caches the computed frame for ~0.4 s so ``_record_history`` and
+        multiple concurrent WebSocket clients read the same 2 Hz snapshot
+        without mutating the estimator out-of-phase.
+        """
         if self._state_manager is None:
             return None
-        return self._state_manager.get_frame()
+        now = time.monotonic()
+        if self._cached_frame is not None and (now - self._cached_frame_mono) < 0.4:
+            return self._cached_frame
+        frame = self._state_manager.get_frame()
+        self._cached_frame = frame
+        self._cached_frame_mono = now
+        return frame
 
     def skip_forward(self, seconds: float):
         """Skip forward in the replayer, processing all skipped messages instantly."""
@@ -228,9 +283,11 @@ class LiveSession:
         idx = replayer._current_index
         while idx < len(replayer._messages) and replayer._messages[idx].timestamp < target_ts:
             msg = replayer._messages[idx]
-            self._state_manager.process_message(msg.topic, msg.data, msg.timestamp)
+            if not (self._strip_positions and msg.topic in ("Position", "Position.z")):
+                self._state_manager.process_message(msg.topic, msg.data, msg.timestamp)
             idx += 1
         replayer._current_index = idx
+        self._cached_frame = None
         self._state_manager.skip_new_radio()
         logger.info(f"Skipped forward {seconds}s: {current_ts:.1f}s -> {target_ts:.1f}s (idx {idx})")
 
@@ -293,58 +350,155 @@ def _find_track_data(year: int, round_num: int, session_type: str) -> dict | Non
             logger.info(f"Track data fallback: using {year}/{round_num}/{alt_type} for {session_type}")
             return data
 
-    # 3. Previous years, same round number (track outlines rarely change)
-    for prev_year in range(year - 1, year - 4, -1):
-        for alt_type in ("R", "Q"):
-            data = get_json(f"sessions/{prev_year}/{round_num}/{alt_type}/track.json")
-            if data:
-                logger.info(f"Track data fallback: using {prev_year}/{round_num}/{alt_type} for {year}/{round_num}/{session_type}")
-                return data
+    # 3. Previous years, matching by *circuit slug* (never raw round_num, since
+    # F1 calendar round numbers shift every season — e.g. 8/24 shifted in 2026).
+    from services import openf1_track
+
+    target_info = openf1_track.get_circuit_info(year, round_num)
+    if target_info:
+        target_slug = target_info["slug"]
+        for prev_year in range(year - 1, year - 4, -1):
+            for ev in openf1_track._load_schedule_events(prev_year):
+                prev_round = ev.get("round_number")
+                if not prev_round:
+                    continue
+                prev_loc = str(ev.get("location") or ev.get("event_name") or "").strip()
+                if openf1_track._slugify(prev_loc) != target_slug:
+                    continue
+                for alt_type in ("R", "Q"):
+                    data = get_json(f"sessions/{prev_year}/{prev_round}/{alt_type}/track.json")
+                    if data:
+                        logger.info(
+                            f"Track data fallback: using {prev_year}/{prev_round}/{alt_type} "
+                            f"({target_slug}) for {year}/{round_num}/{session_type}"
+                        )
+                        return data
 
     return None
 
 
 def _get_test_data_dir(year: int, round_num: int, session_type: str) -> str | None:
-    """Find test data directory for a given session."""
-    base = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "live_test")
-    path = os.path.join(base, f"{year}_{round_num}_{session_type}")
-    if os.path.isdir(path):
-        return path
+    """Find .jsonStream test data directory for a given session."""
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "live_test"),
+    ]
+    data_dir = os.environ.get("DATA_DIR")
+    if data_dir:
+        candidates.append(os.path.join(data_dir, "live_test"))
+    for base in candidates:
+        path = os.path.join(base, f"{year}_{round_num}_{session_type}")
+        if os.path.isdir(path):
+            return path
     return None
 
 
+def _get_benchmark_cache_dir(year: int, round_num: int, session_type: str) -> str | None:
+    """Find a cached OpenF1 benchmark session directory (preferring ``*_full``)."""
+    from services import openf1_track
+
+    info = openf1_track.get_circuit_info(year, round_num)
+    if not info:
+        return None
+    slug = info["slug"]
+    base = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "benchmark_cache")
+    for suffix in ("_full", ""):
+        path = os.path.join(base, f"{slug}_{year}_{session_type}{suffix}")
+        if os.path.isfile(os.path.join(path, "laps.json")) and os.path.isfile(os.path.join(path, "meta.json")):
+            return path
+    return None
+
+
+def _load_benchmark_profile(cache_dir: str) -> dict | None:
+    path = os.path.join(cache_dir, "profile.json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as exc:
+        logger.warning(f"Failed to load benchmark profile {path}: {exc}")
+        return None
+
+
 async def _get_or_create_session(
-    year: int, round_num: int, session_type: str, speed: float, source: str
+    year: int,
+    round_num: int,
+    session_type: str,
+    speed: float,
+    source: str,
+    strip_positions: bool = False,
 ) -> LiveSession | None:
     """Get existing live session or create a new one.
 
-    source: "auto" (test data if available, else SignalR), "test", or "signalr"
+    source: "auto" (live_test -> benchmark_cache -> SignalR), "test", "benchmark", or "signalr"
     """
-    key = f"{year}_{round_num}_{session_type}"
+    key = f"{year}_{round_num}_{session_type}{':nopos' if strip_positions else ''}"
 
     if key not in _live_sessions:
         data_dir = _get_test_data_dir(year, round_num, session_type)
+        bench_dir = _get_benchmark_cache_dir(year, round_num, session_type)
 
         if source == "signalr":
             # Force real SignalR connection
             session = LiveSession(key, session_type)
             _live_sessions[key] = session
-            await session.start(year=year, round_num=round_num, use_signalr=True)
+            await session.start(
+                year=year, round_num=round_num, use_signalr=True, strip_positions=strip_positions
+            )
         elif source == "test" and data_dir:
-            # Force test replayer
+            # Force .jsonStream test replayer
             session = LiveSession(key, session_type)
             _live_sessions[key] = session
-            await session.start(year=year, round_num=round_num, data_dir=data_dir, speed=speed)
+            await session.start(
+                year=year,
+                round_num=round_num,
+                data_dir=data_dir,
+                speed=speed,
+                strip_positions=strip_positions,
+                replayer_kind="jsonstream",
+            )
+        elif source == "benchmark" and bench_dir:
+            # Force cached OpenF1 benchmark replayer
+            session = LiveSession(key, session_type)
+            _live_sessions[key] = session
+            await session.start(
+                year=year,
+                round_num=round_num,
+                data_dir=bench_dir,
+                speed=speed,
+                strip_positions=strip_positions,
+                replayer_kind="openf1",
+            )
         elif source == "auto":
-            # Auto: use test data if available, otherwise try SignalR
+            # Auto: .jsonStream test data -> OpenF1 benchmark cache -> real SignalR
             if data_dir:
                 session = LiveSession(key, session_type)
                 _live_sessions[key] = session
-                await session.start(year=year, round_num=round_num, data_dir=data_dir, speed=speed)
+                await session.start(
+                    year=year,
+                    round_num=round_num,
+                    data_dir=data_dir,
+                    speed=speed,
+                    strip_positions=strip_positions,
+                    replayer_kind="jsonstream",
+                )
+            elif bench_dir:
+                session = LiveSession(key, session_type)
+                _live_sessions[key] = session
+                await session.start(
+                    year=year,
+                    round_num=round_num,
+                    data_dir=bench_dir,
+                    speed=speed,
+                    strip_positions=strip_positions,
+                    replayer_kind="openf1",
+                )
             else:
                 session = LiveSession(key, session_type)
                 _live_sessions[key] = session
-                await session.start(year=year, round_num=round_num, use_signalr=True)
+                await session.start(
+                    year=year, round_num=round_num, use_signalr=True, strip_positions=strip_positions
+                )
         else:
             return None
 
@@ -370,6 +524,7 @@ async def live_websocket(
     type: str = Query("R"),
     speed: float = Query(10.0),
     source: str = Query("auto"),
+    strip_positions: bool = Query(False),
     token: str = Query(""),
 ):
     from auth import is_auth_enabled, verify_token
@@ -383,7 +538,7 @@ async def live_websocket(
     if is_public_mode():
         await websocket.close(code=4403, reason="Live timing is not available here")
         return
-    if not is_valid_session(year, round_num, type) or source not in ("auto", "test", "signalr"):
+    if not is_valid_session(year, round_num, type) or source not in ("auto", "test", "benchmark", "signalr"):
         await websocket.close(code=4400, reason="Invalid session")
         return
 
@@ -391,7 +546,9 @@ async def live_websocket(
 
     session = None
     try:
-        session = await _get_or_create_session(year, round_num, type, speed, source)
+        session = await _get_or_create_session(
+            year, round_num, type, speed, source, strip_positions=strip_positions
+        )
 
         if session is None:
             await websocket.send_json({
@@ -491,7 +648,7 @@ async def live_websocket(
             if session.client_count == 0:
                 await asyncio.sleep(2)
                 if session.client_count == 0:
-                    key = f"{year}_{round_num}_{type}"
+                    key = f"{year}_{round_num}_{type}{':nopos' if strip_positions else ''}"
                     if key in _live_sessions:
                         await session.stop()
                         del _live_sessions[key]

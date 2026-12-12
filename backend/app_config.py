@@ -80,6 +80,16 @@ def photo_sync_available() -> bool:
     return bool(os.environ.get("OPENROUTER_API_KEY")) and not is_public_mode()
 
 
+def estimated_live_positions_enabled() -> bool:
+    """Fall back to timing-estimated car positions when live Position.z is unavailable."""
+    return _flag("ESTIMATED_LIVE_POSITIONS", True)
+
+
+def openf1_track_fallback_enabled() -> bool:
+    """Fetch historical circuit outlines/speed profiles from OpenF1 when not cached locally."""
+    return _flag("OPENF1_TRACK_FALLBACK", True)
+
+
 def set_cache(response, seconds: int, immutable: bool = False) -> None:
     """Cache-Control for read-only data.
 
